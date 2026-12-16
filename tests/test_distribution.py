@@ -13,7 +13,7 @@ from tools.validate_wheel import validate_console_script_targets
 
 
 PROJECT_ROOT = Path(__file__).parents[1]
-BENCHMARK_DEPENDENCIES = {"matplotlib==3.11.2", "tqdm==4.70.1"}
+BENCHMARK_DEPENDENCIES = {"matplotlib==3.11.2", "tqdm==4.70.2"}
 EXPLAINABILITY_DEPENDENCIES = {"captum==0.9.0", "matplotlib==3.11.2", "pillow==13.0.0"}
 BENCHMARK_PACKAGES = {"vit", "benchmark"}
 ENTRY_POINTS_PATH = "vit-0.1.1.dist-info/entry_points.txt"

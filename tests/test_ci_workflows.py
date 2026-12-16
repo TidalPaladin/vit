@@ -15,10 +15,10 @@ MAKEFILE = REPOSITORY_ROOT / "Makefile"
 CIRCLECI_CONFIGURATION = REPOSITORY_ROOT / ".circleci" / "config.yml"
 CODECOV_CONFIGURATION = REPOSITORY_ROOT / "codecov.yml"
 CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-SETUP_UV_ACTION = "astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2"
+SETUP_UV_ACTION = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
 UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-UV_VERSION = "0.13.7"
-UV_CHECKSUM = "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"
+UV_VERSION = "0.13.16"
+UV_CHECKSUM = "26978cb79bfc8ce241cbe9d991003bd83a261c4e585d54c8a02901ee4783f806"
 
 
 def load_workflow(name: str) -> dict[str, Any]:
@@ -105,7 +105,7 @@ def test_ci_cache_is_restored_for_forks_but_saved_only_by_trusted_writers() -> N
             "github.event.pull_request.head.repo.full_name == github.repository }}"
         )
         assert step["with"]["cache-dependency-glob"] == "pyproject.toml\nuv.lock"
-        assert "uv-0.13.7" in step["with"]["cache-suffix"]
+        assert "uv-0.13.16" in step["with"]["cache-suffix"]
         assert "torch-2.15.0" in step["with"]["cache-suffix"]
 
 
