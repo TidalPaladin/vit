@@ -133,8 +133,13 @@ def test_qat_attention_trace_matches_forward(layer_case) -> None:
 def test_qat_compiled_forward_and_backward(layer_case) -> None:
     layer, args, kwargs, names = layer_case
     quantize_(layer, FqnToConfig(OrderedDict.fromkeys(names, _qat_config())), filter_fn=None)
-    expected = layer(*args, **kwargs)
-    compiled = torch.compile(layer, fullgraph=True)
+    # The layer can call compiled helpers when Dynamo is enabled at import time.
+    with torch.compiler.set_stance("force_eager"):
+        expected = layer(*args, **kwargs)
+    # Approximate CUDA division can move an int4 weight across a half-step at -7.5.
+    compiled = torch.compile(
+        layer, fullgraph=True, options={"eager_numerics.division_rounding": True} if args[0].is_cuda else None
+    )
 
     actual = compiled(*args, **kwargs)
     actual.square().mean().backward()
