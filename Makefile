@@ -3,7 +3,7 @@
 PROJECT=vit
 QUALITY_DIRS=$(PROJECT) tests benchmark tools examples
 CLEAN_DIRS=$(PROJECT) tests benchmark tools examples
-UV_VERSION=0.13.7
+UV_VERSION=0.13.16
 UVX=uvx
 UV=$(UVX) --from uv==$(UV_VERSION) uv
 PYTHON=$(UV) run python

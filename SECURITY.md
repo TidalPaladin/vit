@@ -6,14 +6,14 @@ Run the public-vulnerability audit against both supported Python bounds:
 
 ```console
 make audit-dependencies PYTHON_VERSION=3.11
-make audit-dependencies PYTHON_VERSION=3.14
+make audit-dependencies PYTHON_VERSION=3.15
 ```
 
 The target exports every locked dependency group from `uv.lock`, omits the local project, and passes the pinned
 requirements to `pip-audit==2.10.1`. A known public vulnerability makes the command fail. The independent
 `dependency-audit.yml` workflow runs both Python bounds every Monday at 06:17 UTC and on manual request.
 
-The same workflow runs `zizmor==1.28.0` against every GitHub Actions workflow and records scanner versions, commands,
+The same workflow runs `zizmor==1.33.1` against every GitHub Actions workflow and records scanner versions, commands,
 the UTC query time, the `uv.lock` SHA-256 digest, the supported Python bounds, and the PyPI advisory service. It also
 checks direct, optional, build, and dependency-group pins for PyPI yanks, inactive classifiers, and `requires-python`
 conflicts. Those lifecycle findings are informational; network, parsing, and command errors fail the job. Reports are
@@ -34,7 +34,7 @@ advisory does not apply, link to supporting evidence, and include a review date 
 
 | Surface | Coverage decision |
 | --- | --- |
-| Direct and transitive Python packages | Audited from all locked groups for Python 3.11 and 3.14 on Linux. |
+| Direct and transitive Python packages | Audited from all locked groups for Python 3.11 and 3.15 on Linux. |
 | Public vulnerability data | `pip-audit==2.10.1` queries PyPI's public vulnerability service. |
 | Project source | Not covered by `pip-audit`; formatting, linting, typing, and tests remain separate quality gates. |
 | Native libraries bundled inside wheels | Not covered unless the vulnerability is reported against the Python package. Review upstream package advisories during dependency updates. |

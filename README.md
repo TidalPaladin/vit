@@ -14,7 +14,7 @@ pip install "vit @ git+https://github.com/TidalPaladin/vit.git"
 ```
 
 The supported Python versions are 3.11 through 3.15. The pinned runtime uses PyTorch 2.15.0 and TorchAO 0.18.0.
-NumPy stays at 2.4.6 on Python 3.11 and uses 2.5.4 on newer supported Python versions.
+NumPy stays at 2.4.6 on Python 3.11 and uses 2.5.5 on newer supported Python versions.
 
 For benchmarking capabilities, install with the benchmarking extras:
 
