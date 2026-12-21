@@ -130,6 +130,14 @@ token_specialized_attention_static_batch_sizes: [128, 256, 512]
 target workload justify another mode. See [`docs/aot-export.md`](docs/aot-export.md) for `torch.export` and
 AOTInductor support for every mode.
 
+### Patch normalization
+
+[Dual PatchNorm](https://arxiv.org/abs/2302.01327) places LayerNorm before and after patch projection.
+Set `patch_pre_norm="layernorm"` and `patch_post_norm="layernorm"` with RoPE to use this design.
+Each option also accepts experimental `"rmsnorm"` or `None` (default). Pre-normalization operates on each
+flattened 2D or 3D patch independently. Post-normalization follows the stem, including any additive position encoding.
+Choose either explicit post-normalization or `patch_embed_normalization=True` to use the backbone norm.
+
 ## Quantization-Aware Training
 
 Apply a TorchAO `QATConfig` before you create the optimizer. For example, configure an instantiated `model` for
