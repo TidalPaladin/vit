@@ -140,6 +140,8 @@ class ViTConfig:
     norm_type: NormType = "rmsnorm"
     qk_normalization: bool = False
     patch_embed_normalization: bool = False
+    patch_pre_norm: NormType | None = field(default=None, kw_only=True)
+    patch_post_norm: NormType | None = field(default=None, kw_only=True)
 
     # Heads
     heads: dict[str, HeadConfigType] = field(default_factory=dict)
@@ -150,9 +152,6 @@ class ViTConfig:
     token_specialized_attention_compile_mode: TokenSpecializedAttentionCompileMode = "auto"
     token_specialized_attention_static_batch_sizes: tuple[int, ...] | None = None
 
-    patch_pre_norm: NormType | None = None
-    patch_post_norm: NormType | None = None
-
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
         if self.hidden_size % self.num_attention_heads != 0:
@@ -160,13 +159,13 @@ class ViTConfig:
                 f"hidden_size ({self.hidden_size}) must be divisible by "
                 f"num_attention_heads ({self.num_attention_heads})"
             )
+        if self.norm_type not in NORM_TYPE_CHOICES:
+            raise ValueError(f"Unsupported norm_type: {self.norm_type}")
         if self.patch_embed_normalization and self.patch_post_norm is not None:
             raise ValueError("Choose either patch_embed_normalization or patch_post_norm")
         for norm in (self.patch_pre_norm, self.patch_post_norm):
             if norm is not None and norm not in NORM_TYPE_CHOICES:
                 raise ValueError(f"Unsupported patch normalization: {norm}")
-        if self.norm_type not in NORM_TYPE_CHOICES:
-            raise ValueError(f"Unsupported norm_type: {self.norm_type}")
         if self.pos_enc == "fourier" and self.hidden_size % 2 != 0:
             raise ValueError(f"hidden_size ({self.hidden_size}) must be even when using Fourier positional encoding")
         if self.conditioning_size is not None and self.conditioning_size <= 0:
