@@ -322,3 +322,22 @@ class TestRopePositionEmbedding:
 
         assert_close(sin1, sin2, msg=f"Normalization mode {normalize_coords} should be deterministic")
         assert_close(cos1, cos2, msg=f"Normalization mode {normalize_coords} should be deterministic")
+
+
+@pytest.mark.parametrize("mode", ["min", "max", "separate"])
+def test_model_coordinates(mode):
+    from vit.vit import ViTConfig
+
+    model = ViTConfig(3, (4, 4), (12, 20), 1, 64, 128, 4, rope_normalize_coords=mode, dtype=torch.float32).instantiate()
+    expected = _reference_axial_rope(
+        height=3, width=5, head_dim=16, base=100, normalize_coords=mode, dtype=torch.float32, device=torch.device("cpu")
+    )
+    assert_close(model.prepare_rope((3, 5)), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_high_resolution_positions(dtype):
+    rope = RopePositionEmbedding(64, num_heads=1, dtype=dtype)
+    table = rope(H=1, W=256)
+    assert table.transpose(0, 1).flatten(1).unique(dim=0).size(0) == 256
+    assert_close(table, RopePositionEmbedding(64, num_heads=1, dtype=torch.float32)(H=1, W=256).to(dtype))

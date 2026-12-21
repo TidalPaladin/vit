@@ -53,7 +53,8 @@ class RopePositionEmbedding(nn.Module):
         self.rescale_coords = rescale_coords
         self.dtype = dtype
 
-        periods = self._make_periods(head_dim, dtype=dtype, device=device)
+        compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        periods = self._make_periods(head_dim, dtype=compute_dtype, device=device)
         self.register_buffer("periods", periods, persistent=True)
 
     def forward(self, *, H: int, W: int, rope_seed: int | None = None) -> Tensor:
@@ -67,7 +68,7 @@ class RopePositionEmbedding(nn.Module):
         axis_angles = coordinates.unsqueeze(-1) * radians_per_coordinate
         half_angles = axis_angles.reshape(H * W, self.D_head // _ROTARY_PAIR_SIZE)
         angles = torch.cat((half_angles, half_angles), dim=-1)
-        return torch.stack((angles.sin(), angles.cos()))
+        return torch.stack((angles.sin(), angles.cos())).to(self.dtype)
 
     if TYPE_CHECKING:
 
@@ -93,7 +94,10 @@ class RopePositionEmbedding(nn.Module):
 
     def _make_coordinates(self, height: int, width: int) -> Tensor:
         height_denominator, width_denominator = self._coordinate_denominators(height, width)
-        options = {"device": self.periods.device, "dtype": self.dtype}
+        options = {
+            "device": self.periods.device,
+            "dtype": torch.float64 if self.periods.dtype == torch.float64 else torch.float32,
+        }
         height_centers = (torch.arange(height, **options) + 0.5) / height_denominator
         width_centers = (torch.arange(width, **options) + 0.5) / width_denominator
         coordinates = torch.cartesian_prod(height_centers, width_centers).reshape(height * width, _AXIS_COUNT)

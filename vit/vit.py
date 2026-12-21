@@ -557,6 +557,7 @@ class ViT(nn.Module):
             self.rope = RopePositionEmbedding(
                 config.hidden_size,
                 base=config.rope_base,
+                normalize_coords=config.rope_normalize_coords,
                 num_heads=config.num_attention_heads,
                 rescale_coords=config.rope_rescale_coords,
                 shift_coords=config.rope_shift_coords,
