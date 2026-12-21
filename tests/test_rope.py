@@ -341,3 +341,18 @@ def test_high_resolution_positions(dtype):
     table = rope(H=1, W=256)
     assert table.transpose(0, 1).flatten(1).unique(dim=0).size(0) == 256
     assert_close(table, RopePositionEmbedding(64, num_heads=1, dtype=torch.float32)(H=1, W=256).to(dtype))
+
+
+def test_rotary_table_follows_module_conversions():
+    rope = RopePositionEmbedding(64, num_heads=1, dtype=torch.bfloat16)
+    reference = RopePositionEmbedding(64, num_heads=1, dtype=torch.float32)(H=3, W=256)
+    assert_close(rope.float()(H=3, W=256), reference)
+    assert_close(rope.half()(H=3, W=256), reference.half())
+    assert_close(rope.double()(H=3, W=256), reference.double(), atol=1e-6, rtol=1e-6)
+
+
+def test_double_geometry_survives_half_conversion():
+    rope = RopePositionEmbedding(64, num_heads=1, dtype=torch.float64)
+    expected = rope(H=3, W=17)
+    assert rope.half()(H=3, W=17).dtype == torch.float16
+    assert_close(rope.double()(H=3, W=17), expected, atol=0, rtol=0)
