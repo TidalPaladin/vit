@@ -2,7 +2,8 @@
 """Two-dimensional rotary position embeddings."""
 
 import math
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Literal, Self
 
 import torch
 from torch import Tensor, nn
@@ -20,6 +21,21 @@ class RopePositionEmbedding(nn.Module):
     """Create 2D RoPE sine and cosine tables for an image token grid."""
 
     periods: Tensor
+    _output: Tensor
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._output.dtype
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        """Move fixed geometry with the module without rounding it to half precision."""
+        geometry = {name: value for name, value in self.named_buffers(recurse=False) if name != "_output"}
+        super()._apply(fn, recurse)
+        for name, original in geometry.items():
+            converted = self.get_buffer(name)
+            if converted.dtype in (torch.float16, torch.bfloat16) and not original.is_meta:
+                setattr(self, name, original.to(device=converted.device))
+        return self
 
     def __init__(
         self,
@@ -57,7 +73,7 @@ class RopePositionEmbedding(nn.Module):
         self.shift_coords = shift_coords
         self.jitter_coords = jitter_coords
         self.rescale_coords = rescale_coords
-        self.dtype = dtype
+        self.register_buffer("_output", torch.empty(0, device=device, dtype=dtype), persistent=False)
 
         compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
         periods = self._make_periods(head_dim, dtype=compute_dtype, device=device)
