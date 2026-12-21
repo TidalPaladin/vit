@@ -183,8 +183,8 @@ def _trace_vit(
     if forward_args.mask is not None:
         x = apply_mask(forward_args.mask.to(inputs.device), x)
     x = model.add_prefix_tokens(x)
-    rope = (
-        model.prepare_rope(tokenized_size, forward_args.mask, forward_args.rope_seed)
+    prepared = (
+        model.prepare_rotations(tokenized_size, forward_args.mask, forward_args.rope_seed)
         if model.rope is not None
         else None
     )
@@ -195,6 +195,7 @@ def _trace_vit(
     layers: list[LayerTrace] = []
     for layer_index in range(model.config.depth):
         block = model.get_block(layer_index)
+        rope = model.block_rotations(prepared, layer_index)
         residual_pre = intervention("residual_pre", layer_index, x) if intervention is not None else x
         x = residual_pre
         attention_output, probabilities, head_outputs = eager_self_attention(block.self_attention, x, rope)

@@ -32,7 +32,7 @@ from .norm import NORM_TYPE_CHOICES, NormType, make_norm
 from .packed import PackedAttentionBackend, PackedSequence
 from .patch_embed import PatchEmbed2d, PatchEmbed3d
 from .pos_enc import PositionEncoder
-from .rope import RopePositionEmbedding
+from .rope import RopePositionEmbedding, RopeVariant
 from .tokens import apply_mask, create_mask
 from .transformer import CrossAttentionTransformer, TransformerDecoderLayer, TransformerEncoderLayer
 
@@ -150,6 +150,11 @@ class ViTConfig:
     token_specialized_attention_compile_mode: TokenSpecializedAttentionCompileMode = "auto"
     token_specialized_attention_static_batch_sizes: tuple[int, ...] | None = None
 
+    rope_variant: RopeVariant = "axial"
+    rope_spiral_directions: int = 16
+    rope_spiral_scale: float = 1.5
+    rope_compass_dft: bool = True
+
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
         if self.hidden_size % self.num_attention_heads != 0:
@@ -157,6 +162,8 @@ class ViTConfig:
                 f"hidden_size ({self.hidden_size}) must be divisible by "
                 f"num_attention_heads ({self.num_attention_heads})"
             )
+        if self.rope_variant != "axial" and self.pos_enc != "rope":
+            raise ValueError("Directional rotary variants require pos_enc=rope")
         if self.norm_type not in NORM_TYPE_CHOICES:
             raise ValueError(f"Unsupported norm_type: {self.norm_type}")
         if self.pos_enc == "fourier" and self.hidden_size % 2 != 0:
@@ -556,6 +563,11 @@ class ViT(nn.Module):
         if config.pos_enc == "rope":
             self.rope = RopePositionEmbedding(
                 config.hidden_size,
+                variant=config.rope_variant,
+                depth=config.depth,
+                spiral_directions=config.rope_spiral_directions,
+                spiral_scale=config.rope_spiral_scale,
+                compass_dft=config.rope_compass_dft,
                 base=config.rope_base,
                 normalize_coords=config.rope_normalize_coords,
                 num_heads=config.num_attention_heads,
@@ -838,29 +850,35 @@ class ViT(nn.Module):
         cls_tokens = self.cls_tokens.expand(B, -1, -1)
         return torch.cat([cls_tokens, register_tokens, x], dim=1)
 
-    def prepare_rope(
-        self,
-        tokenized_size: Sequence[int],
-        mask: Tensor | None = None,
-        rope_seed: int | None = None,
-    ) -> Tensor:
+    def prepare_rotations(
+        self, tokenized_size: Sequence[int], mask: Tensor | None = None, rope_seed: int | None = None
+    ) -> Tensor | None:
+        """Keep Compass coordinates compact until the corresponding block runs."""
         if self.rope is None:
-            raise ValueError("RoPE is not enabled")
-
-        if len(tokenized_size) == 2:
-            H, W = tokenized_size
-            rope = self.rope(H=H, W=W, rope_seed=rope_seed)
-        else:
+            return None
+        if len(tokenized_size) != 2:
             raise ValueError(f"RoPE not supported for non-2D input, got {tokenized_size}")
+        H, W = tokenized_size
+        if self.rope.variant == "compass":
+            coords = self.rope.coordinates(H, W, rope_seed)
+            return coords if mask is None else apply_mask(mask, coords.expand(mask.shape[0], -1, -1))
+        rope = self.rope(H=H, W=W, rope_seed=rope_seed)
+        if mask is None:
+            return rope
+        return torch.stack([apply_mask(mask, row.expand(mask.shape[0], -1, -1))[:, None] for row in rope])
 
-        if mask is not None:
-            B = mask.shape[0]
-            sin, cos = rope
-            sin = apply_mask(mask, sin[None].expand(B, -1, -1))
-            cos = apply_mask(mask, cos[None].expand(B, -1, -1))
-            rope = torch.stack([sin[:, None, ...], cos[:, None, ...]], dim=0)
+    def block_rotations(self, prepared: Tensor | None, layer: int) -> Tensor | None:
+        if self.rope is not None and self.rope.variant == "compass" and prepared is not None:
+            return self.rope.project(prepared, layer)
+        return prepared
 
-        return rope
+    def prepare_rope(
+        self, tokenized_size: Sequence[int], mask: Tensor | None = None, rope_seed: int | None = None, *, layer: int = 0
+    ) -> Tensor:
+        table = self.block_rotations(self.prepare_rotations(tokenized_size, mask, rope_seed), layer)
+        if table is None:
+            raise ValueError("RoPE is not enabled")
+        return table
 
     def normalize_patch_embeddings(self, x: Tensor) -> Tensor:
         return self.patch_embed_norm(x) if self.patch_embed_norm is not None else x
@@ -925,13 +943,21 @@ class ViT(nn.Module):
         if self.rope is None and rope is not None:
             raise ValueError("packed RoPE values were provided to a ViT without RoPE")
 
+        compass = self.rope is not None and self.rope.variant == "compass"
+        if compass and rope is not None and rope.shape != (visual_features.values.shape[0], 2):
+            raise ValueError("Packed Compass requires [total_tokens, 2] coordinates")
         packed, aligned_rope = _add_packed_prefix(
             visual_features,
             self.cls_tokens,
             self.register_tokens,
-            rope,
+            None if compass else rope,
         )
-        for block in self.blocks:
+        if compass and rope is not None and self.config.num_global_tokens:
+            indices, _, _ = _packed_visual_destinations(visual_features, self.config.num_global_tokens)
+            rope = rope.new_zeros((packed.values.shape[0], 2)).index_copy(0, indices, rope)
+        for i, block in enumerate(self.blocks):
+            if compass and self.rope is not None and rope is not None:
+                aligned_rope = self.rope.project(rope, i).transpose(1, 2)
             assert isinstance(block, TransformerEncoderLayer)
             if self.config.activation_checkpointing and self.training:
                 layout = packed
@@ -999,7 +1025,10 @@ class ViT(nn.Module):
         packed_visual = PackedSequence.from_padded(visual_features, mask)
 
         packed_rope = None
-        if self.rope is not None:
+        if self.rope is not None and self.rope.variant == "compass":
+            coords = self.rope.coordinates(*tokenized_size, rope_seed=rope_seed)
+            packed_rope = coords.expand(images.shape[0], -1, -1)[mask]
+        elif self.rope is not None:
             dense_rope = self.prepare_rope(tokenized_size, rope_seed=rope_seed)
             batch_size = images.shape[0]
             packed_rope = torch.stack(
@@ -1034,11 +1063,12 @@ class ViT(nn.Module):
         x = self.add_prefix_tokens(x)
 
         # Prepare RoPE sin/cos if needed
-        rope = self.prepare_rope(tokenized_size, mask, rope_seed) if self.rope is not None else None
+        prepared = self.prepare_rotations(tokenized_size, mask, rope_seed)
 
         # Apply transformer
-        for block in self.blocks:
+        for i, block in enumerate(self.blocks):
             assert isinstance(block, TransformerEncoderLayer)
+            rope = self.block_rotations(prepared, i)
             if self.config.activation_checkpointing and self.training:
                 x = cast(Tensor, checkpoint(block, x, rope, conditioning, use_reentrant=False))
             else:
@@ -1092,12 +1122,13 @@ class ViT(nn.Module):
         x = self.normalize_patch_embeddings(x)
         x = apply_mask(mask, x) if mask is not None else x
         x = self.add_prefix_tokens(x)
-        rope = self.prepare_rope(tokenized_size, mask, rope_seed) if self.rope is not None else None
+        prepared = self.prepare_rotations(tokenized_size, mask, rope_seed)
 
         # Apply transformer
         weights: dict[str, Tensor] = {}
         for i, block in enumerate(self.blocks):
             assert isinstance(block, TransformerEncoderLayer)
+            rope = self.block_rotations(prepared, i)
             w_i = block.self_attention.forward_weights(x, rope=rope)
             weights[f"layer_{i}"] = self._reshape_attention_weights(w_i, tokenized_size, mask)
             x = block(x, rope=rope, conditioning=conditioning)

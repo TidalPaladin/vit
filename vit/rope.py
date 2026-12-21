@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Axial two-dimensional rotary position embeddings."""
+"""Two-dimensional rotary position embeddings."""
 
 import math
 from typing import TYPE_CHECKING, Literal
@@ -8,6 +8,7 @@ import torch
 from torch import Tensor, nn
 
 
+RopeVariant = Literal["axial", "spiral", "compass"]
 CoordinateNormalization = Literal["min", "max", "separate"]
 _AXIS_COUNT = 2
 _ROTARY_PAIR_SIZE = 2
@@ -16,7 +17,7 @@ _FULL_ROTATION_RADIANS = 2 * math.pi
 
 
 class RopePositionEmbedding(nn.Module):
-    """Create axial 2D RoPE sine and cosine tables for an image token grid."""
+    """Create 2D RoPE sine and cosine tables for an image token grid."""
 
     periods: Tensor
 
@@ -25,6 +26,11 @@ class RopePositionEmbedding(nn.Module):
         embed_dim: int,
         *,
         num_heads: int,
+        variant: RopeVariant = "axial",
+        depth: int = 1,
+        spiral_directions: int = 16,
+        spiral_scale: float = 1.5,
+        compass_dft: bool = True,
         base: float | None = 100.0,
         min_period: float | None = None,
         max_period: float | None = None,
@@ -57,18 +63,66 @@ class RopePositionEmbedding(nn.Module):
         periods = self._make_periods(head_dim, dtype=compute_dtype, device=device)
         self.register_buffer("periods", periods, persistent=True)
 
-    def forward(self, *, H: int, W: int, rope_seed: int | None = None) -> Tensor:
-        """Return stacked sine and cosine tables with shape ``(2, H * W, head_dim)``."""
+        if variant not in ("axial", "spiral", "compass"):
+            raise ValueError(f"Unknown RoPE variant: {variant}")
+        self.variant = variant
+        self.compass_dft = compass_dft
+        pairs = head_dim // 2
+        if variant == "spiral":
+            if spiral_directions < 2 or spiral_directions % 2 or spiral_scale <= 0 or not math.isfinite(spiral_scale):
+                raise ValueError("Spiral requires an even positive direction count and positive finite scale")
+            # Adjacent frequency pairs share a direction and its perpendicular.
+            count = min(spiral_directions, 2 * ((len(periods) + 1) // 2))
+            index = torch.arange(len(periods), device=device)
+            phi = ((index // 2) % (count // 2)).to(periods.dtype) * (math.pi / count)
+            phi = torch.cat((phi, phi + math.pi / 2))
+            self.register_buffer("directions", torch.stack((phi.cos(), phi.sin())) * spiral_scale, persistent=False)
+        elif variant == "compass":
+            shape = (depth, num_heads, pairs)
+            angle = torch.arange(pairs, device=device, dtype=periods.dtype) * (_FULL_ROTATION_RADIANS / pairs)
+            self.radius = nn.Parameter((_FULL_ROTATION_RADIANS / periods).repeat_interleave(2).expand(shape).clone())
+            self.azimuth = nn.Parameter(angle.expand(shape).clone())
+            if compass_dft:
+                # Real matrices keep the unitary transform exportable without complex operators.
+                phase = angle[:, None] * torch.arange(pairs, device=device, dtype=periods.dtype)
+                self.register_buffer("real", phase.cos() / math.sqrt(pairs), persistent=False)
+                self.register_buffer("imag", -phase.sin() / math.sqrt(pairs), persistent=False)
+
+    directions: Tensor
+    real: Tensor
+    imag: Tensor
+
+    def coordinates(self, H: int, W: int, rope_seed: int | None = None) -> Tensor:
+        """Sample one coordinate transform shared by all layers."""
         coordinates = self._make_coordinates(H, W)
         if self.training:
-            generator = self._make_generator(rope_seed, coordinates.device)
-            coordinates = self._augment_coordinates(coordinates, generator)
+            coordinates = self._augment_coordinates(coordinates, self._make_generator(rope_seed, coordinates.device))
+        return coordinates
 
-        radians_per_coordinate = _FULL_ROTATION_RADIANS / self.periods
-        axis_angles = coordinates.unsqueeze(-1) * radians_per_coordinate
-        half_angles = axis_angles.reshape(H * W, self.D_head // _ROTARY_PAIR_SIZE)
+    def project(self, coordinates: Tensor, layer: int = 0) -> Tensor:
+        """Map [..., tokens, 2] coordinates to rotations, adding a head axis for Compass."""
+        if self.variant == "compass":
+            radius = self.radius[layer].to(coordinates)
+            angle = self.azimuth[layer].to(coordinates)
+            x, y = radius * angle.cos(), radius * angle.sin()
+            if self.compass_dft:
+                with torch.autocast(device_type=coordinates.device.type, enabled=False):
+                    real, imag = self.real.to(coordinates), self.imag.to(coordinates)
+                    x, y = x @ real - y @ imag, x @ imag + y @ real
+            half_angles = (
+                coordinates[..., None, :, 0, None] * x[:, None, :] + coordinates[..., None, :, 1, None] * y[:, None, :]
+            )
+        elif self.variant == "spiral":
+            projections = (coordinates.unsqueeze(-1) * self.directions).sum(-2)
+            half_angles = projections * (_FULL_ROTATION_RADIANS / self.periods).repeat(2)
+        else:
+            half_angles = (coordinates.unsqueeze(-1) * (_FULL_ROTATION_RADIANS / self.periods)).flatten(-2)
         angles = torch.cat((half_angles, half_angles), dim=-1)
         return torch.stack((angles.sin(), angles.cos())).to(self.dtype)
+
+    def forward(self, *, H: int, W: int, rope_seed: int | None = None) -> Tensor:
+        """Return the shared table or the first Compass layer."""
+        return self.project(self.coordinates(H, W, rope_seed))
 
     if TYPE_CHECKING:
 
