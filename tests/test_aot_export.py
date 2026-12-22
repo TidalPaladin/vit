@@ -98,3 +98,26 @@ def test_aot_inductor_package_roundtrip(
         actual = loaded(dynamic_example)
 
     _assert_features_match(actual, expected)
+
+
+@pytest.mark.compile
+def test_indexed_compass_package(tmp_path: Path) -> None:
+    model, x = _export_model("auto", "compass")
+    with torch.no_grad():
+        model.get_block(0).self_attention.out_proj.weight.normal_(std=0.02)
+    ids = torch.tensor([[0, 2], [1, 3]])
+    batch = torch.export.Dim("batch", min=1, max=4)
+    ep = torch.export.export(
+        model,
+        (x,),
+        kwargs={"patch_indices": ids},
+        dynamic_shapes={"x": {0: batch}, "patch_indices": {0: batch}},
+        strict=True,
+    )
+    package = torch._inductor.aoti_compile_and_package(ep, package_path=str(tmp_path / "indexed.pt2"))
+    loaded = torch._inductor.aoti_load_package(str(package))
+    x = torch.randn(3, 3, 8, 8)
+    ids = torch.tensor([[0, 3], [0, 1], [1, 2]])
+    mask = torch.zeros(3, 4, dtype=torch.bool).scatter_(1, ids, True)
+    with torch.no_grad():
+        _assert_features_match(loaded(x, patch_indices=ids), model(x, mask))

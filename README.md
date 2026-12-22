@@ -105,6 +105,18 @@ extra gate bias, quantization and explicit GLU autotuning keep their existing pa
 The token-specialized CUDA MLP still compiles both norms with the projections when eligible.
 See the [training measurements](benchmark_results/swiglu/production.md).
 
+On CUDA with BF16 autocast, the standard disjoint 2D stem for RoPE or no positional encoding
+uses a compiled linear projection with the existing convolution weights. In eager ViT calls, a
+Boolean mask with the same positive number of visible patches per image selects patches before
+projection. Ragged masks retain dense convolution and padding. The 3D stem is unchanged.
+
+For full-graph compilation or export of masked 2D inputs, call `model(images, patch_indices=indices)`.
+Supply zero-based, row-major patch IDs as an int64 tensor of shape `[batch, visible]` on the image
+device. IDs must be in bounds. Output order follows the supplied IDs. Use ascending indices to
+match the Boolean mask order. Pass only one of `mask` and `patch_indices`. Explicit indices avoid
+the host synchronization needed to determine a Boolean mask's output length. Compass reuses
+the same indices for rotations. See the [stem measurements](benchmark_results/patch_embedding/README.md).
+
 With stochastic depth enabled, each dense encoder branch samples its own examples without replacement.
 Attention selects the matching RoPE rows. On CUDA with a three-dimensional FP32 residual stream,
 compiled helpers reuse an inverse row map to merge the scaled residual and accumulate input gradients.
@@ -390,8 +402,8 @@ Keep `pos_enc="rope"` and select `rope_variant` in `ViTConfig`. The default `"ax
 - `"compass"` implements [Compass-RoPE](https://proceedings.mlr.press/v306/min26f.html).
   Each layer and head learns polar frequencies. Set `rope_compass_dft=False` to disable intra-head DFT mixing.
   The dense encoder computes one rotation per feature pair on the shared image grid. Masked attention selects
-  the rows for each image after stochastic depth selects the active examples. Sparse batches with fewer visible
-  positions than grid cells use direct projection.
+  the rows for each image after stochastic depth selects the active examples. The Boolean mask fallback can project sparse batches
+  directly when fewer positions are visible than the grid has cells.
   For indexed Compass with 32 features per head, CUDA can fuse Q/K LayerNorm and rotation in both passes.
   This path uses Triton with FP32 weights and FP32 inputs or BF16 autocast. The backward kernel uses atomic
   additions for shared grid gradients. Deterministic mode, unsupported layouts and `torch.export` use PyTorch

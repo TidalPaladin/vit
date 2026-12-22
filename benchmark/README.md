@@ -444,3 +444,17 @@ Make sure benchmarking dependencies are installed:
 ```bash
 uv sync --group benchmarking
 ```
+
+## Patch embedding
+
+Run `uv run python -m benchmark.patch_embedding` on an idle CUDA GPU. Redirect standard output
+to a JSONL file. The benchmark compares the original compiled Conv2d with the automatic BF16
+projection and, for students, precomputed patch indices. It includes prefix concatenation in
+every case. Students keep half the patches and differentiate the projection weights, bias and
+prefix. Teachers process the full grid without gradients. Input pixels do not require gradients.
+The automatic student measurement includes converting a Boolean mask to indices.
+
+The script checks relative errors, warms up each method for ten calls, and alternates measurement
+order across five trials of 40 calls. Each JSON line records median CUDA event times, incremental
+peak allocation in bytes and relative L2 errors for output, weight, bias and prefix gradients
+(output only for teachers). See the [recorded results](../benchmark_results/patch_embedding/README.md).
