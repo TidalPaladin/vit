@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -14,6 +15,7 @@ from .norm import NormType, apply_norm, get_norm_bias, is_layer_norm, make_norm,
 from .quantization import linear_forward, qat_linear, quantize_linears
 
 
+_HAS_TRITON = torch.version.cuda is not None and find_spec("triton") is not None
 VALID_ADALN_GATE_INITS = (0.0, 1.0)
 MIN_GLU_AUTOTUNE_HIDDEN_SIZE = 512
 
@@ -189,6 +191,7 @@ def norm_mlp_glu(
     output_gate: Tensor | None = None,
     fc1_module: nn.Linear | None = None,
     fc2_module: nn.Linear | None = None,
+    fuse_swiglu: bool = False,
     # fmt: on
 ) -> Tensor:
     if norm_weight is not None:
@@ -204,14 +207,32 @@ def norm_mlp_glu(
 
     # FC1 - GLU
     x = linear_forward(x, fc1_weight, fc1_bias, fc1_module)
-    x_linear, x_glu = x.chunk(2, dim=-1)
-    if limit is not None:
-        x_linear = x_linear.clamp(min=-limit, max=limit)
-        x_glu = x_glu.clamp(min=None, max=limit)
-    if extra_bias is not None:
-        x_linear = x_linear + extra_bias
-    x = activation(x_glu) * x_linear
-    x = F.dropout(x, p=dropout, training=training)
+    if (
+        fuse_swiglu
+        and _HAS_TRITON
+        and training
+        and activation is F.silu
+        and 0 < dropout < 1
+        and limit is None
+        and extra_bias is None
+        and x.is_cuda
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.is_contiguous()
+        and 0 < x.numel() < 2**31
+        and not torch.compiler.is_exporting()
+    ):
+        from .swiglu_dropout import SwiGLUDropout
+
+        x = SwiGLUDropout.apply(x, dropout)
+    else:
+        x_linear, x_glu = x.chunk(2, dim=-1)
+        if limit is not None:
+            x_linear = x_linear.clamp(min=-limit, max=limit)
+            x_glu = x_glu.clamp(min=None, max=limit)
+        if extra_bias is not None:
+            x_linear = x_linear + extra_bias
+        x = activation(x_glu) * x_linear
+        x = F.dropout(x, p=dropout, training=training)
 
     # FC2
     x = linear_forward(x, fc2_weight, fc2_bias, fc2_module)
@@ -426,6 +447,28 @@ class NormMLP(nn.Module):
         norm_shift: Tensor | None = None,
         output_gate: Tensor | None = None,
     ) -> Tensor:
+        # Include both prefix and visual normalization in the same graph as the projections.
+        if (
+            self.visual_norm is not None
+            and x.is_cuda
+            and self.quantization_config is None
+            and not self.glu_max_autotune_gemm
+            and norm_scale_delta is None
+            and norm_shift is None
+        ):
+            if torch.compiler.is_compiling():
+                return self._forward_impl(x, None, None, output_gate, True)
+            return _compiled_specialized_mlp(self, x, None, None, output_gate, True)
+        return self._forward_impl(x, norm_scale_delta, norm_shift, output_gate)
+
+    def _forward_impl(
+        self,
+        x: Tensor,
+        norm_scale_delta: Tensor | None,
+        norm_shift: Tensor | None,
+        output_gate: Tensor | None,
+        fuse_swiglu: bool = False,
+    ) -> Tensor:
         norm_weight: Tensor | None = self.norm.weight
         norm_bias: Tensor | None = get_norm_bias(self.norm)
         if self.visual_norm is not None:
@@ -463,6 +506,7 @@ class NormMLP(nn.Module):
                 output_gate,
                 qat_linear(self.fc1),
                 qat_linear(self.fc2),
+                **({"fuse_swiglu": True} if fuse_swiglu else {}),
                 # fmt: on
             )
         else:
@@ -499,6 +543,9 @@ class NormMLP(nn.Module):
             output_gate: Tensor | None = None,
         ) -> Tensor:
             return self.forward(x, norm_scale_delta=norm_scale_delta, norm_shift=norm_shift, output_gate=output_gate)
+
+
+_compiled_specialized_mlp = torch.compile(NormMLP._forward_impl, fullgraph=True, dynamic=True)
 
 
 class AdaNormMLP(NormMLP):

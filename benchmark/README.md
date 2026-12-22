@@ -142,6 +142,22 @@ baseline, not a public `ViTConfig` mode. Use fresh processes and compiler caches
 Detailed workflows, recipes, and interpretation guidance are maintained in:
 - `.agents/skills/vit-component-benchmark/SKILL.md`
 
+### Token-specialized SwiGLU MLP
+
+Run all three masked grids on the same GPU. Each command runs a different case order.
+
+```bash
+uv run python -m benchmark.swiglu --cases split compiled fused
+uv run python -m benchmark.swiglu --cases compiled fused split
+uv run python -m benchmark.swiglu --cases fused split compiled
+```
+
+The `split` case normalizes prefix and visual tokens outside the compiled projections.
+The `compiled` case includes both norms in the graph. The `fused` case also uses the Triton
+SwiGLU and dropout kernels. Each JSON line contains the median times and peak allocation above the
+starting allocation. Each sample lists forward, backward and total milliseconds in that order.
+See the [inputs and results](../benchmark_results/swiglu/README.md).
+
 ### Compass self-attention
 
 Run each grid in a separate process on the same CUDA device. The command prints JSON lines.
