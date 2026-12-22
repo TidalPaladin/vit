@@ -142,6 +142,31 @@ baseline, not a public `ViTConfig` mode. Use fresh processes and compiler caches
 Detailed workflows, recipes, and interpretation guidance are maintained in:
 - `.agents/skills/vit-component-benchmark/SKILL.md`
 
+### Compass self-attention
+
+Run each grid in a separate process on the same CUDA device. The command prints JSON lines.
+
+```bash
+for grid in 8 14 16; do
+  uv run python -m benchmark.compass --grid "$grid"
+done
+```
+
+The benchmark times one ViT-S self-attention layer with 12 heads, Q/K normalization, eight prefix tokens,
+FP32 parameters and BF16 autocast. It covers specialized and shared QKV projections. Training keeps half
+the patches and uses the batch size after 10% stochastic depth (460 of 512 or 115 of 128). Inference
+uses all patches and the full batch. CUDA events measure four groups of 25 calls after five warmups.
+The reported times are medians of the group means.
+
+- `reference` uses the original full-width rotation table.
+- `compact` starts with one rotation per feature pair. Its masked gather happens outside the timer.
+- `indexed` gathers inside compiled attention and includes gradient accumulation into the shared grid.
+
+Training times include differentiation with respect to the supplied rotation tensor. The separate
+`projection_ms` measurement covers forward projection from prepared coordinates before stochastic depth.
+It divides the batched grid computation by 12. It excludes mask creation and the backward pass.
+The layer timings exclude the MLP, teacher, predictor and optimizer.
+
 ### Packed Attention Decision Benchmark
 
 `vit-packed-attention-benchmark` is the variable-length attention decision surface. Its deterministic defaults cover

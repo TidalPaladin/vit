@@ -370,6 +370,9 @@ Keep `pos_enc="rope"` and select `rope_variant` in `ViTConfig`. The default `"ax
   `rope_spiral_scale` defaults to 1.5.
 - `"compass"` implements [Compass-RoPE](https://proceedings.mlr.press/v306/min26f.html).
   Each layer and head learns polar frequencies. Set `rope_compass_dft=False` to disable intra-head DFT mixing.
+  The dense encoder computes one rotation per feature pair on the shared image grid. Masked attention selects
+  the rows for each image after stochastic depth selects the active examples. Sparse batches with fewer visible
+  positions than grid cells use direct projection. See the [Compass layer benchmark](benchmark/README.md#compass-self-attention).
 
 Both use the model's normalized patch centers, period base and seeded coordinate augmentation.
 For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`

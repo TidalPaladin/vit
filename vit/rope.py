@@ -3,7 +3,7 @@
 
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
 import torch
 from torch import Tensor, nn
@@ -15,6 +15,17 @@ _AXIS_COUNT = 2
 _ROTARY_PAIR_SIZE = 2
 _HEAD_DIMENSION_MULTIPLE = _AXIS_COUNT * _ROTARY_PAIR_SIZE
 _FULL_ROTATION_RADIANS = 2 * math.pi
+
+
+class IndexedRotations(NamedTuple):
+    """A per-layer grid and the visible grid rows for each example."""
+
+    grid: Tensor
+    indices: Tensor
+
+    def select(self) -> Tensor:
+        rows = self.grid.permute(2, 0, 1, 3).index_select(0, self.indices.flatten())
+        return rows.view(*self.indices.shape, *rows.shape[1:]).permute(2, 0, 3, 1, 4)
 
 
 class RopePositionEmbedding(nn.Module):
@@ -115,16 +126,26 @@ class RopePositionEmbedding(nn.Module):
             coordinates = self._augment_coordinates(coordinates, self._make_generator(rope_seed, coordinates.device))
         return coordinates
 
+    def _frequencies(self, coordinates: Tensor, layers: int | slice) -> tuple[Tensor, Tensor]:
+        radius = self.radius[layers].to(coordinates)
+        angle = self.azimuth[layers].to(coordinates)
+        x, y = radius * angle.cos(), radius * angle.sin()
+        if self.compass_dft:
+            with torch.autocast(device_type=coordinates.device.type, enabled=False):
+                real, imag = self.real.to(coordinates), self.imag.to(coordinates)
+                x, y = x @ real - y @ imag, x @ imag + y @ real
+        return x, y
+
+    def compass_grid(self, coordinates: Tensor) -> Tensor:
+        """Project the shared grid once per layer and store one rotation per feature pair."""
+        x, y = self._frequencies(coordinates, slice(None))
+        angles = coordinates[:, 0, None] * x.unsqueeze(-2) + coordinates[:, 1, None] * y.unsqueeze(-2)
+        return torch.stack((angles.sin(), angles.cos()), dim=1).to(self.dtype)
+
     def project(self, coordinates: Tensor, layer: int = 0) -> Tensor:
         """Map [..., tokens, 2] coordinates to rotations, adding a head axis for Compass."""
         if self.variant == "compass":
-            radius = self.radius[layer].to(coordinates)
-            angle = self.azimuth[layer].to(coordinates)
-            x, y = radius * angle.cos(), radius * angle.sin()
-            if self.compass_dft:
-                with torch.autocast(device_type=coordinates.device.type, enabled=False):
-                    real, imag = self.real.to(coordinates), self.imag.to(coordinates)
-                    x, y = x @ real - y @ imag, x @ imag + y @ real
+            x, y = self._frequencies(coordinates, layer)
             half_angles = (
                 coordinates[..., None, :, 0, None] * x[:, None, :] + coordinates[..., None, :, 1, None] * y[:, None, :]
             )
@@ -248,5 +269,10 @@ def apply_rope(x: Tensor, rope: Tensor) -> Tensor:
     assert prefix_length >= 0
 
     prefix = working[:, :, :prefix_length, :]
-    rotated = rope_apply(working[:, :, prefix_length:, :], sin, cos)
+    visual = working[:, :, prefix_length:, :]
+    if sin.shape[-1] * 2 == x.shape[-1]:
+        first, second = visual.chunk(2, dim=-1)
+        rotated = torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
+    else:
+        rotated = rope_apply(visual, sin, cos)
     return torch.cat((prefix, rotated), dim=-2).to(original_dtype)

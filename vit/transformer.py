@@ -10,6 +10,7 @@ from .initialization import zero_bias_if_present
 from .layer_scale import LayerScale
 from .norm import NormType
 from .packed import PackedAttentionBackend, PackedSequence
+from .rope import IndexedRotations
 
 
 def _select_residual_subset(x: Tensor, drop_path_rate: float, training: bool) -> tuple[Tensor, Tensor | None, float]:
@@ -292,11 +293,16 @@ class TransformerEncoderLayer(nn.Module):
         if qkv_quantization_config is not None or attn_quantization_config is not None:
             self.self_attention.apply_quantization(qkv_quantization_config, attn_quantization_config)
 
-    def forward(self, x: Tensor, rope: Tensor | None = None, conditioning: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, rope: Tensor | IndexedRotations | None = None, conditioning: Tensor | None = None
+    ) -> Tensor:
         batch_size = x.shape[0]
 
         x_residual, keep_indices, residual_scale = _select_residual_subset(x, self.drop_path_rate, self.training)
-        rope_residual = _subset_batched_rope(rope, keep_indices, batch_size)
+        if isinstance(rope, IndexedRotations):
+            rope_residual = IndexedRotations(rope.grid, _subset_batch(rope.indices, keep_indices, batch_size))
+        else:
+            rope_residual = _subset_batched_rope(rope, keep_indices, batch_size)
         o = self.layer_scale_attn(self.self_attention(x_residual, rope=rope_residual))
         x = _merge_residual_subset(x, o, keep_indices, residual_scale)
 
@@ -331,7 +337,9 @@ class TransformerEncoderLayer(nn.Module):
 
     if TYPE_CHECKING:
 
-        def __call__(self, x: Tensor, rope: Tensor | None = None, conditioning: Tensor | None = None) -> Tensor:
+        def __call__(
+            self, x: Tensor, rope: Tensor | IndexedRotations | None = None, conditioning: Tensor | None = None
+        ) -> Tensor:
             return self.forward(x, rope, conditioning)
 
 
