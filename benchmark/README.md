@@ -158,6 +158,21 @@ SwiGLU and dropout kernels. Each JSON line contains the median times and peak al
 starting allocation. Each sample lists forward, backward and total milliseconds in that order.
 See the [inputs and results](../benchmark_results/swiglu/README.md).
 
+#### GEMM experiments
+
+These CUDA trials use the same ViT-S shape, BF16 autocast and 10% dropout. Run each command
+in a separate process on the same GPU. The first invocation can take longer while Inductor
+benchmarks GEMM implementations. Keep Dynamo enabled.
+
+```bash
+uv run python -m benchmark.swiglu --cases fused tuned fc1 backward fc2 epilogue combined
+uv run python -m benchmark.swiglu --cases fc2 epilogue combined fused tuned fc1 backward
+uv run python -m benchmark.swiglu --cases combined backward fc1 tuned epilogue fc2 fused
+```
+
+The [GEMM comparison](../benchmark_results/swiglu/gemm.md) explains the variants and timing boundaries.
+These experimental kernels run only in the benchmark. Export and evaluation use the library MLP.
+
 ### Compass self-attention
 
 Run each grid in a separate process on the same CUDA device. The command prints JSON lines.

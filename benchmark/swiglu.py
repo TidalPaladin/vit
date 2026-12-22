@@ -9,19 +9,27 @@ import torch
 from vit.fused import _HAS_TRITON, NormMLP, _compiled_specialized_mlp
 
 
+GEMM_CASES = ("tuned", "fc1", "backward", "fc2", "epilogue", "combined")
+
+
 def measure(case: str, grid: int) -> None:
     torch.manual_seed(3)
     batch = 460 if grid == 8 else 115
     length = grid**2 // 2 + 8
-    layer = NormMLP(
-        384,
-        1536,
-        activation="swiglu",
-        norm_type="layernorm",
-        num_global_tokens=8,
-        dropout=0.1,
-        device=torch.device("cuda"),
-    ).train()
+    if case in GEMM_CASES:
+        from .swiglu_gemm import GemmTrial
+
+        layer = GemmTrial(case)
+    else:
+        layer = NormMLP(
+            384,
+            1536,
+            activation="swiglu",
+            norm_type="layernorm",
+            num_global_tokens=8,
+            dropout=0.1,
+            device=torch.device("cuda"),
+        ).train()
     x = torch.randn(batch, length, 384, device="cuda", requires_grad=True)
     dy = torch.randn_like(x, dtype=torch.bfloat16)
     samples = []
@@ -39,8 +47,10 @@ def measure(case: str, grid: int) -> None:
             start.record()
             with torch.autocast("cuda", torch.bfloat16):
                 if case == "split":
+                    assert isinstance(layer, NormMLP)
                     y = layer._forward_impl(x, None, None, None)
                 elif case == "compiled":
+                    assert isinstance(layer, NormMLP)
                     y = _compiled_specialized_mlp(layer, x, None, None, None, False)
                 else:
                     y = layer(x)
@@ -76,10 +86,13 @@ def measure(case: str, grid: int) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--cases", nargs="+", choices=("split", "compiled", "fused"), default=["split", "compiled", "fused"]
+        "--cases",
+        nargs="+",
+        choices=("split", "compiled", "fused", *GEMM_CASES),
+        default=["split", "compiled", "fused"],
     )
     args = parser.parse_args()
-    if "fused" in args.cases and not _HAS_TRITON:
+    if not _HAS_TRITON and set(args.cases).difference({"split", "compiled"}):
         parser.error("Fused training requires CUDA Triton")
     for case in args.cases:
         torch.compiler.reset()
