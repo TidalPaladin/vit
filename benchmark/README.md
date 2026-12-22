@@ -158,6 +158,13 @@ SwiGLU and dropout kernels. Each JSON line contains the median times and peak al
 starting allocation. Each sample lists forward, backward and total milliseconds in that order.
 See the [inputs and results](../benchmark_results/swiglu/README.md).
 
+#### Production GEMM epilogues
+
+Use `uv run python -m benchmark.swiglu --cases fused production` to compare the previous optimized
+MLP with the automatic library path. The `fused` case retains separate GEMMs with fused SwiGLU and
+hidden dropout. The `production` case checks eligibility before timing. Reverse the case order in a
+fresh process to check for order effects. See the [two-GPU results](../benchmark_results/swiglu/production.md).
+
 #### GEMM experiments
 
 These CUDA trials use the same ViT-S shape, BF16 autocast and 10% dropout. Run each command
@@ -171,7 +178,8 @@ uv run python -m benchmark.swiglu --cases combined backward fc1 tuned epilogue f
 ```
 
 The [GEMM comparison](../benchmark_results/swiglu/gemm.md) explains the variants and timing boundaries.
-These experimental kernels run only in the benchmark. Export and evaluation use the library MLP.
+The individual ablations and autotuning combinations remain benchmark-only. The production MLP uses
+the shared kernels with fixed tiles. Evaluation and export use standard PyTorch operations.
 
 ### Compass self-attention
 

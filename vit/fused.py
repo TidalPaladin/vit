@@ -439,6 +439,44 @@ class NormMLP(nn.Module):
             output=output,
         )
 
+    def _can_fuse_gemm(self, x: Tensor) -> bool:
+        if not (
+            _HAS_TRITON
+            and self.training
+            and self._is_glu
+            and self.activation is F.silu
+            and x.is_cuda
+            and not torch.compiler.is_exporting()
+            and not self.glu_max_autotune_gemm
+            and self.quantization_config is None
+            and self.limit is None
+            and self.extra_bias is None
+            and 0 <= self.dropout.p < 1
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and x.dtype in (torch.float32, torch.bfloat16)
+            and x.ndim in (2, 3)
+            and torch.cuda.get_device_capability(x.device)[0] >= 8
+        ):
+            return False
+        hidden, width = self.fc1.in_features, self.fc2.in_features
+        # The kernels mask rows only. All reduction and output tiles must fit exactly.
+        if not (hidden > 0 and width > 0 and hidden % 64 == 0 and width % 64 == 0 and x.shape[-1] == hidden):
+            return False
+        rows = x.numel() // hidden
+        return (
+            0 < rows * max(2 * width, hidden) < 2**31
+            and 2 * width * hidden < 2**31
+            and self.fc1.weight.shape == (2 * width, hidden)
+            and self.fc2.weight.shape == (hidden, width)
+            and (self.fc1.bias is None or self.fc1.bias.shape == (2 * width,))
+            and (self.fc2.bias is None or self.fc2.bias.shape == (hidden,))
+            and all(
+                t is None or (t.is_contiguous() and t.device == x.device and t.dtype in (torch.float32, torch.bfloat16))
+                for t in (self.fc1.weight, self.fc1.bias, self.fc2.weight, self.fc2.bias)
+            )
+        )
+
     def forward(
         self,
         x: Tensor,
@@ -447,6 +485,11 @@ class NormMLP(nn.Module):
         norm_shift: Tensor | None = None,
         output_gate: Tensor | None = None,
     ) -> Tensor:
+        if norm_scale_delta is None and norm_shift is None and output_gate is None and self._can_fuse_gemm(x):
+            from .swiglu_gemm import compiled_gemm
+
+            return compiled_gemm(self, x)
+
         # Include both prefix and visual normalization in the same graph as the projections.
         if (
             self.visual_norm is not None

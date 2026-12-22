@@ -31,6 +31,11 @@ def measure(case: str, grid: int) -> None:
             device=torch.device("cuda"),
         ).train()
     x = torch.randn(batch, length, 384, device="cuda", requires_grad=True)
+    if case == "production":
+        assert isinstance(layer, NormMLP)
+        with torch.autocast("cuda", torch.bfloat16):
+            if not layer._can_fuse_gemm(x):
+                raise RuntimeError("Production SwiGLU epilogues are unavailable for this device and configuration")
     dy = torch.randn_like(x, dtype=torch.bfloat16)
     samples = []
     peaks = []
@@ -49,9 +54,9 @@ def measure(case: str, grid: int) -> None:
                 if case == "split":
                     assert isinstance(layer, NormMLP)
                     y = layer._forward_impl(x, None, None, None)
-                elif case == "compiled":
+                elif case in ("compiled", "fused"):
                     assert isinstance(layer, NormMLP)
-                    y = _compiled_specialized_mlp(layer, x, None, None, None, False)
+                    y = _compiled_specialized_mlp(layer, x, None, None, None, case == "fused")
                 else:
                     y = layer(x)
             forward.record()
@@ -88,7 +93,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cases",
         nargs="+",
-        choices=("split", "compiled", "fused", *GEMM_CASES),
+        choices=("split", "compiled", "fused", "production", *GEMM_CASES),
         default=["split", "compiled", "fused"],
     )
     args = parser.parse_args()

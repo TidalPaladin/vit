@@ -93,12 +93,17 @@ features = model(x)  # ViTFeatures, unchanged from the shared-path model
 Both specialization options default to disabled. Specialized parameters are cloned from their shared counterparts at
 initialization, so enabling the feature does not change the initial function before the paths receive separate updates.
 
-On CUDA, the standard token-specialized MLP compiles both normalization branches and the projections
-together. During training, Triton can fuse SwiGLU and its first dropout for contiguous FP32 or BF16
-projections with no gate clipping or extra bias. Backward regenerates the mask from the saved seed.
-This changes the dropout samples relative to the previous implementation. The output dropout remains
-separate. Export uses standard PyTorch operations. Quantization and explicit GLU GEMM autotuning keep
-their existing paths. See the [MLP measurements](benchmark_results/swiglu/README.md).
+On Ampere and newer NVIDIA GPUs, SwiGLU training with BF16 autocast can fuse activation and
+dropout into both projections. Backward regenerates the hidden dropout mask while computing the
+FC2 input gradient. The kernels use fixed tiles without GEMM autotuning. Shared and specialized
+norms, optional biases and dropout rates from zero up to but excluding one are supported.
+Both hidden and intermediate widths must be multiples of 64. Dropout samples can differ from
+earlier implementations, including at the same training seed.
+
+Evaluation, export, other precisions, unaligned widths, adaptive modulation, gate clipping,
+extra gate bias, quantization and explicit GLU autotuning keep their existing paths.
+The token-specialized CUDA MLP still compiles both norms with the projections when eligible.
+See the [training measurements](benchmark_results/swiglu/production.md).
 
 Token-specialized attention exposes four compilation policies:
 
