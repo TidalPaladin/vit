@@ -22,6 +22,7 @@ class IndexedRotations(NamedTuple):
 
     grid: Tensor
     indices: Tensor
+    fuse_qk: bool = True
 
     def select(self) -> Tensor:
         rows = self.grid.permute(2, 0, 1, 3).index_select(0, self.indices.flatten())

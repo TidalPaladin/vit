@@ -372,7 +372,11 @@ Keep `pos_enc="rope"` and select `rope_variant` in `ViTConfig`. The default `"ax
   Each layer and head learns polar frequencies. Set `rope_compass_dft=False` to disable intra-head DFT mixing.
   The dense encoder computes one rotation per feature pair on the shared image grid. Masked attention selects
   the rows for each image after stochastic depth selects the active examples. Sparse batches with fewer visible
-  positions than grid cells use direct projection. See the [Compass layer benchmark](benchmark/README.md#compass-self-attention).
+  positions than grid cells use direct projection.
+  For indexed Compass with 32 features per head, CUDA can fuse Q/K LayerNorm and rotation in both passes.
+  This path uses Triton with FP32 weights and FP32 inputs or BF16 autocast. The backward kernel uses atomic
+  additions for shared grid gradients. Deterministic mode, unsupported layouts and `torch.export` use PyTorch
+  operators. See the [Compass layer benchmark](benchmark/README.md#compass-self-attention).
 
 Both use the model's normalized patch centers, period base and seeded coordinate augmentation.
 For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`

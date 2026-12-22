@@ -161,6 +161,14 @@ The reported times are medians of the group means.
 - `reference` uses the original full-width rotation table.
 - `compact` starts with one rotation per feature pair. Its masked gather happens outside the timer.
 - `indexed` gathers inside compiled attention and includes gradient accumulation into the shared grid.
+- `fused` combines Q/K LayerNorm and indexed rotation in Triton. Its backward pass recomputes normalization
+  and accumulates the Q and K contributions to each grid position together.
+
+Add `--fusion-only` to compare the two indexed training paths. Use `--reverse` to run the fused path first.
+To isolate each implementation, run `--fusion-only indexed` and `--fusion-only fused` in separate processes.
+Add `--replay` with `--fusion-only` to
+time separate CUDA graphs for forward and backward after warmup. Replay reduces the effect of host
+launch delays. Compare results within the same timing mode. See the [measurements](../benchmark_results/compass/README.md).
 
 Training times include differentiation with respect to the supplied rotation tensor. The separate
 `projection_ms` measurement covers forward projection from prepared coordinates before stochastic depth.

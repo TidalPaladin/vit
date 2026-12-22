@@ -300,7 +300,9 @@ class TransformerEncoderLayer(nn.Module):
 
         x_residual, keep_indices, residual_scale = _select_residual_subset(x, self.drop_path_rate, self.training)
         if isinstance(rope, IndexedRotations):
-            rope_residual = IndexedRotations(rope.grid, _subset_batch(rope.indices, keep_indices, batch_size))
+            rope_residual = IndexedRotations(
+                rope.grid, _subset_batch(rope.indices, keep_indices, batch_size), rope.fuse_qk
+            )
         else:
             rope_residual = _subset_batched_rope(rope, keep_indices, batch_size)
         o = self.layer_scale_attn(self.self_attention(x_residual, rope=rope_residual))

@@ -2,6 +2,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import torch
@@ -16,6 +17,7 @@ from .quantization import linear_forward, qat_linear, quantize_linears
 from .rope import IndexedRotations, apply_rope
 
 
+_HAS_TRITON = torch.version.cuda is not None and find_spec("triton") is not None
 _STATIC_TOKEN_SPECIALIZED_ATTENTION_MIN_BATCH_SIZE = 512
 _QUALIFIED_FLASH_ATTENTION_VERSIONS: frozenset[str] = frozenset()
 TokenSpecializedAttentionCompileMode = Literal["auto", "dynamic", "static", "static_max_autotune"]
@@ -104,6 +106,59 @@ def _apply_qk_norm(
     return q, k
 
 
+def _self_attention_qk(
+    q: Tensor,
+    k: Tensor,
+    q_norm_weight: Tensor | None,
+    q_norm_bias: Tensor | None,
+    k_norm_weight: Tensor | None,
+    k_norm_bias: Tensor | None,
+    qk_use_layer_norm: bool,
+    qk_eps: float,
+    qk_normalization: bool,
+    rope: Tensor | IndexedRotations | None,
+) -> tuple[Tensor, Tensor]:
+    # Export the portable operator graph. The training kernel uses atomic grid gradients.
+    if (
+        isinstance(rope, IndexedRotations)
+        and rope.fuse_qk
+        and qk_normalization
+        and qk_use_layer_norm
+        and not torch.compiler.is_exporting()
+        and _HAS_TRITON
+        and q.is_cuda
+        and not torch.are_deterministic_algorithms_enabled()
+        and q.shape[-1] == 32
+        and (q.dtype == torch.float32 or (q.dtype == torch.bfloat16 and torch.is_autocast_enabled("cuda")))
+        and q_norm_weight is not None
+        and q_norm_bias is not None
+        and k_norm_weight is not None
+        and k_norm_bias is not None
+    ):
+        from .compass_fused import FusedQK, fused_qk_supported
+
+        if fused_qk_supported(q, k, q_norm_weight, q_norm_bias, k_norm_weight, k_norm_bias, rope.grid, rope.indices):
+            return FusedQK.apply(
+                q, k, q_norm_weight, q_norm_bias, k_norm_weight, k_norm_bias, rope.grid, rope.indices, qk_eps
+            )
+    q, k = _apply_qk_norm(
+        q,
+        k,
+        q_norm_weight,
+        q_norm_bias,
+        k_norm_weight,
+        k_norm_bias,
+        qk_use_layer_norm,
+        qk_eps,
+        qk_normalization,
+    )
+    if rope is not None:
+        rotations = rope.select() if isinstance(rope, IndexedRotations) else rope
+        q = apply_rope(q, rotations)
+        k = apply_rope(k, rotations)
+    return q, k
+
+
 def _make_qk_norms(
     head_dim: int,
     norm_type: NormType,
@@ -157,7 +212,7 @@ def project_qkv_packed(
     q, k, v = linear_forward(x, w_in, b_in, qkv_module).chunk(3, dim=-1)
     q = _unfold_head_and_permute(q, head_dim)
     k = _unfold_head_and_permute(k, head_dim)
-    q, k = _apply_qk_norm(
+    q, k = _self_attention_qk(
         q,
         k,
         q_norm_weight,
@@ -167,11 +222,8 @@ def project_qkv_packed(
         qk_use_layer_norm,
         qk_eps,
         qk_normalization,
+        rope,
     )
-    if rope is not None:
-        rotations = rope.select() if isinstance(rope, IndexedRotations) else rope
-        q = apply_rope(q, rotations)
-        k = apply_rope(k, rotations)
     v = _unfold_head_and_permute(v, head_dim)
     return q, k, v
 
@@ -247,7 +299,7 @@ def project_token_specialized_qkv_packed(
     q, k, v = qkv.chunk(3, dim=-1)
     q = _unfold_head_and_permute(q, head_dim)
     k = _unfold_head_and_permute(k, head_dim)
-    q, k = _apply_qk_norm(
+    q, k = _self_attention_qk(
         q,
         k,
         q_norm_weight,
@@ -257,11 +309,8 @@ def project_token_specialized_qkv_packed(
         qk_use_layer_norm,
         qk_eps,
         qk_normalization,
+        rope,
     )
-    if rope is not None:
-        rotations = rope.select() if isinstance(rope, IndexedRotations) else rope
-        q = apply_rope(q, rotations)
-        k = apply_rope(k, rotations)
     v = _unfold_head_and_permute(v, head_dim)
     return q, k, v
 

@@ -11,6 +11,7 @@ authors = [
 ]
 dependencies = [
   "torch==2.15.0",
+  "triton==3.9.0; sys_platform == 'linux'",
   "numpy==2.4.6; python_version < '3.12'",
   "numpy==2.5.5; python_version >= '3.12'",
   "pyyaml==6.0.5",
