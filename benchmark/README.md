@@ -142,6 +142,23 @@ baseline, not a public `ViTConfig` mode. Use fresh processes and compiler caches
 Detailed workflows, recipes, and interpretation guidance are maintained in:
 - `.agents/skills/vit-component-benchmark/SKILL.md`
 
+### Dense stochastic depth
+
+Run the complete training branches on a CUDA GPU with Dynamo enabled.
+
+```bash
+uv run python -m benchmark.stochastic_depth
+uv run python -m benchmark.stochastic_depth --cases production reference
+uv run python -m benchmark.stochastic_depth --replay
+```
+
+The reference reproduces the original selection, LayerScale and indexed addition. Production calls
+the encoder branch methods. Both include sampling, subset selection, the full sublayer, the residual
+merge and backward. The attention cases include indexed Compass row selection, Q/K normalization
+and grid gradients. The standalone component benchmark's `drop_path_residual` times a Bernoulli
+mask on an already computed tensor. Use the [branch measurements](../benchmark_results/stochastic_depth/README.md)
+to evaluate the dense encoder's selective execution.
+
 ### Token-specialized SwiGLU MLP
 
 Run all three masked grids on the same GPU. Each command runs a different case order.

@@ -105,6 +105,13 @@ extra gate bias, quantization and explicit GLU autotuning keep their existing pa
 The token-specialized CUDA MLP still compiles both norms with the projections when eligible.
 See the [training measurements](benchmark_results/swiglu/production.md).
 
+With stochastic depth enabled, each dense encoder branch samples its own examples without replacement.
+Attention selects the matching RoPE rows. On CUDA with a three-dimensional FP32 residual stream,
+compiled helpers reuse an inverse row map to merge the scaled residual and accumulate input gradients.
+Eligible BF16 SwiGLU MLPs compile selection with normalization. Attention keeps its existing compilation
+policy. CPU, export and an outer `torch.compile` use standard PyTorch indexing. Evaluation and inactive
+stochastic depth bypass sampling. See the [branch measurements](benchmark_results/stochastic_depth/README.md).
+
 Token-specialized attention exposes four compilation policies:
 
 | Mode | Runtime behavior |
