@@ -12,6 +12,7 @@ from torch import Tensor
 from torch.utils import _pytree
 from torch.utils.checkpoint import checkpoint
 
+from .adaptive import plan_context_merge
 from .attention import (
     TokenSpecializedAttentionCompileMode,
     _validate_token_specialized_attention_compile_policy,
@@ -154,6 +155,8 @@ class ViTConfig:
     rope_spiral_directions: int = 16
     rope_spiral_scale: float = 1.5
     rope_compass_dft: bool = True
+    adaptive_context: bool = False
+    adaptive_context_merge_ratio: float = 0.25
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
@@ -162,6 +165,10 @@ class ViTConfig:
                 f"hidden_size ({self.hidden_size}) must be divisible by "
                 f"num_attention_heads ({self.num_attention_heads})"
             )
+        if self.adaptive_context and (len(self.patch_size) != 2 or self.pos_enc != "rope"):
+            raise ValueError("Adaptive context requires 2D RoPE")
+        if not 0 <= self.adaptive_context_merge_ratio <= 0.75:
+            raise ValueError("adaptive_context_merge_ratio must be between 0 and 0.75")
         if self.rope_variant != "axial" and self.pos_enc != "rope":
             raise ValueError("Directional rotary variants require pos_enc=rope")
         if self.norm_type not in NORM_TYPE_CHOICES:
@@ -1095,12 +1102,14 @@ class ViT(nn.Module):
         # Prepare transformer input
         tokenized_size = self.stem.tokenized_size(x.shape[2:])
         if patch_indices is not None:
+            if self.config.adaptive_context:
+                raise ValueError("Adaptive context requires a Boolean mask instead of patch_indices")
             if mask is not None:
                 raise ValueError("Specify either mask or patch_indices, not both")
             if not isinstance(self.stem, PatchEmbed2d):
                 raise ValueError("patch_indices requires a 2D patch embedding")
             x = self.stem(x, patch_indices=patch_indices)
-        elif mask is not None and isinstance(self.stem, PatchEmbed2d):
+        elif mask is not None and isinstance(self.stem, PatchEmbed2d) and not self.config.adaptive_context:
             x, patch_indices = self.stem.forward_masked(x, mask)
             if patch_indices is not None:
                 mask = None
@@ -1108,11 +1117,26 @@ class ViT(nn.Module):
             x = self.stem(x)
         x = self.normalize_patch_embeddings(x)
         x = apply_mask(mask, x) if mask is not None else x
+        merge = None
+        fine = x
+        if self.config.adaptive_context and mask is not None:
+            merge = plan_context_merge(
+                fine, mask, (tokenized_size[0], tokenized_size[1]), self.config.adaptive_context_merge_ratio
+            )
+        if merge is not None:
+            assert self.rope is not None and mask is not None
+            x = merge.pool(fine)
+            grid = self.rope.coordinates(tokenized_size[0], tokenized_size[1], rope_seed)
+            coordinates = merge.pool(apply_mask(mask, grid.expand(mask.shape[0], -1, -1)))
+            prepared = coordinates if self.rope.variant == "compass" else self.rope.project(coordinates).unsqueeze(2)
+            rotations: Iterator[Tensor | IndexedRotations | None] = (
+                self.block_rotations(prepared, i) for i in range(len(self.blocks))
+            )
+        else:
+            rotations = self._encoder_rotations(tokenized_size, mask, rope_seed, x.shape[1], patch_indices)
+        pooled = x
         x = self.add_prefix_tokens(x)
 
-        rotations = self._encoder_rotations(
-            tokenized_size, mask, rope_seed, x.shape[1] - self.prefix_length, patch_indices
-        )
         for block, rope in zip(self.blocks, rotations, strict=True):
             assert isinstance(block, TransformerEncoderLayer)
             if self.config.activation_checkpointing and self.training:
@@ -1120,7 +1144,10 @@ class ViT(nn.Module):
             else:
                 x = block(x, rope=rope, conditioning=conditioning)
 
-        # Prepare output
+        # Restore the fine context before normalization, prediction and Gram losses.
+        if merge is not None:
+            prefix = x[:, : self.prefix_length]
+            x = torch.cat((prefix, merge.restore(x[:, self.prefix_length :], pooled, fine)), dim=1)
         x = self.output_norm(x) if output_norm else x
         return ViTFeatures(x, self.config.num_register_tokens, self.config.num_cls_tokens, tokenized_size)
 
@@ -1162,6 +1189,8 @@ class ViT(nn.Module):
         mask: Tensor | None = None,
         rope_seed: int | None = None,
     ) -> dict[str, Tensor]:
+        if self.config.adaptive_context and mask is not None:
+            raise ValueError("Masked adaptive context has no fine-grid attention weights")
         self._validate_conditioning(conditioning)
 
         # Prepare transformer input

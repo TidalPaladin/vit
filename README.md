@@ -413,3 +413,20 @@ Both use the model's normalized patch centers, period base and seeded coordinate
 For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`
 as `rope` to `encode_packed`. Other variants expect shared sine and cosine tables.
 Use `model.prepare_rope(grid, layer=i)` to inspect one layer. Train new variants before comparing accuracy.
+
+### Experimental adaptive context compression
+
+Set `adaptive_context=True` with 2D RoPE to shorten a masked student's encoder sequence.
+The stem still projects disjoint fine patches. Only fully visible, grid-aligned 2×2 groups compete for merging.
+Groups with the lowest mean channel variance merge first. This deterministic heuristic has no learned router.
+The student encodes each group at its mean position, then adds its encoder update to every original member
+before the output norm. The predictor receives the original visible order and count. Unmasked teachers are unchanged.
+
+`adaptive_context_merge_ratio` is the requested fraction of visible tokens to remove (default 0.25, range 0–0.75).
+Each merge saves three tokens. The least eligible image limits the batch. Ragged masks or batches with no complete
+groups use the ordinary dense path. This option applies only to masked dense forwards. Packed execution keeps its
+original tokens. Fine-grid tracing and attention inspection reject masked adaptive inputs.
+
+Routing synchronizes with the device. Measure total training time and memory on the intended mask distribution.
+Small images or scattered masks may give no savings. Compression changes the learning problem. Validate downstream
+quality before using it for a training run.
