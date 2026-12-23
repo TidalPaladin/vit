@@ -359,3 +359,19 @@ See [`benchmark/README.md`](benchmark/README.md) for detailed documentation.
 * [Dropout: A Simple Way to Prevent Neural Networks from Overfitting](https://www.cs.toronto.edu/~rsalakhu/papers/srivastava14a.pdf)
 
 * [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+
+### Directional RoPE
+
+Keep `pos_enc="rope"` and select `rope_variant` in `ViTConfig`. The default `"axial"` keeps the existing checkpoint layout.
+
+- `"spiral"` implements [Spiral RoPE](https://proceedings.mlr.press/v306/liu26dj.html).
+  It projects positions onto multiple fixed directions. Adjacent frequency pairs share perpendicular directions.
+  `rope_spiral_directions` defaults to 16 and is capped at the number of available paired groups.
+  `rope_spiral_scale` defaults to 1.5.
+- `"compass"` implements [Compass-RoPE](https://proceedings.mlr.press/v306/min26f.html).
+  Each layer and head learns polar frequencies. Set `rope_compass_dft=False` to disable intra-head DFT mixing.
+
+Both use the model's normalized patch centers, period base and seeded coordinate augmentation.
+For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`
+as `rope` to `encode_packed`. Other variants expect shared sine and cosine tables.
+Use `model.prepare_rope(grid, layer=i)` to inspect one layer. Train new variants before comparing accuracy.

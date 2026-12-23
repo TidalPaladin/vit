@@ -467,8 +467,11 @@ class TestPackedViT:
         )
         return ViT(config, device=torch.device("cuda"))
 
-    def test_forward_matches_independent_images_with_prefixes_and_rope(self):
-        model = self._model(qk_normalization=True, layer_scale=0.1).eval()
+    @pytest.mark.parametrize("variant", ["axial", "spiral", "compass"])
+    def test_forward_matches_independent_images_with_prefixes_and_rope(self, variant):
+        model = self._model(rope_variant=variant, qk_normalization=True, layer_scale=0.1).eval()
+        for i in range(2):
+            torch.nn.init.normal_(model.get_block(i).self_attention.out_proj.weight, std=0.02)
         images = torch.randn(3, 3, 16, 16, device="cuda", dtype=torch.bfloat16)
         mask = torch.tensor(
             [

@@ -71,8 +71,9 @@ def _apply_flat_rope(q: Tensor, k: Tensor, rope: Tensor | None) -> tuple[Tensor,
     original_dtype = q.dtype
     q_working = q.type_as(rope)
     k_working = k.type_as(rope)
-    sin = sin.unsqueeze(1)
-    cos = cos.unsqueeze(1)
+    if sin.ndim == 2:
+        sin = sin.unsqueeze(1)
+        cos = cos.unsqueeze(1)
     q_rotated = (
         q_working * cos
         + torch.cat((-q_working[..., q.shape[-1] // 2 :], q_working[..., : q.shape[-1] // 2]), dim=-1) * sin
@@ -1142,7 +1143,10 @@ class SelfAttention(nn.Module):
             raise RuntimeError("packed attention does not support token specialization")
         if self.qkv_quantization_config is not None or self.out_quantization_config is not None:
             raise RuntimeError("packed attention does not support quantized attention projections")
-        if rope is not None and rope.shape != (2, x.values.shape[0], self._head_dim):
+        if rope is not None and rope.shape not in (
+            (2, x.values.shape[0], self._head_dim),
+            (2, x.values.shape[0], self.out_proj.in_features // self._head_dim, self._head_dim),
+        ):
             raise ValueError(f"packed RoPE must have shape [2, total_tokens, head_dim], got {tuple(rope.shape)}")
 
         resolved_backend: PackedAttentionBackend = backend
