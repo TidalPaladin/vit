@@ -5,6 +5,7 @@ import torch
 from torch.testing import assert_close
 
 from vit import TokenSpecializedAttentionCompileMode, ViT, ViTConfig, ViTFeatures
+from vit.rope import RopeVariant
 
 
 COMPILE_MODES: tuple[TokenSpecializedAttentionCompileMode, ...] = (
@@ -17,7 +18,9 @@ EXAMPLE_BATCH_SIZE = 2
 DYNAMIC_BATCH_MAX = 4
 
 
-def _export_model(compile_mode: TokenSpecializedAttentionCompileMode) -> tuple[ViT, torch.Tensor]:
+def _export_model(
+    compile_mode: TokenSpecializedAttentionCompileMode, variant: RopeVariant = "axial"
+) -> tuple[ViT, torch.Tensor]:
     static_batch_sizes = (EXAMPLE_BATCH_SIZE,) if compile_mode != "dynamic" else None
     config = ViTConfig(
         in_channels=3,
@@ -29,6 +32,7 @@ def _export_model(compile_mode: TokenSpecializedAttentionCompileMode) -> tuple[V
         num_attention_heads=2,
         hidden_dropout=0.0,
         attention_dropout=0.0,
+        rope_variant=variant,
         num_cls_tokens=1,
         num_register_tokens=1,
         specialize_global_token_norms=True,
@@ -72,12 +76,13 @@ def test_direct_vit_export_save_and_load(
 
 
 @pytest.mark.compile
-@pytest.mark.parametrize("compile_mode", COMPILE_MODES)
+@pytest.mark.parametrize("compile_mode,variant", [(mode, "axial") for mode in COMPILE_MODES] + [("auto", "compass")])
 def test_aot_inductor_package_roundtrip(
+    variant: RopeVariant,
     compile_mode: TokenSpecializedAttentionCompileMode,
     tmp_path: Path,
 ) -> None:
-    model, example = _export_model(compile_mode)
+    model, example = _export_model(compile_mode, variant)
     batch = torch.export.Dim("batch", min=1, max=DYNAMIC_BATCH_MAX)
     exported = torch.export.export(model, (example,), dynamic_shapes=({0: batch},))
     package_path = tmp_path / f"vit-{compile_mode}.pt2"
@@ -85,7 +90,7 @@ def test_aot_inductor_package_roundtrip(
     torch._inductor.aoti_compile_and_package(exported, package_path=str(package_path))
     loaded = torch._inductor.aoti_load_package(str(package_path))
     dynamic_example = torch.randn(EXAMPLE_BATCH_SIZE + 1, 3, 8, 8)
-    reference_model, _ = _export_model("dynamic")
+    reference_model, _ = _export_model("dynamic", variant)
     reference_model.load_state_dict(model.state_dict())
 
     with torch.no_grad():
@@ -93,3 +98,26 @@ def test_aot_inductor_package_roundtrip(
         actual = loaded(dynamic_example)
 
     _assert_features_match(actual, expected)
+
+
+@pytest.mark.compile
+def test_indexed_compass_package(tmp_path: Path) -> None:
+    model, x = _export_model("auto", "compass")
+    with torch.no_grad():
+        model.get_block(0).self_attention.out_proj.weight.normal_(std=0.02)
+    ids = torch.tensor([[0, 2], [1, 3]])
+    batch = torch.export.Dim("batch", min=1, max=4)
+    ep = torch.export.export(
+        model,
+        (x,),
+        kwargs={"patch_indices": ids},
+        dynamic_shapes={"x": {0: batch}, "patch_indices": {0: batch}},
+        strict=True,
+    )
+    package = torch._inductor.aoti_compile_and_package(ep, package_path=str(tmp_path / "indexed.pt2"))
+    loaded = torch._inductor.aoti_load_package(str(package))
+    x = torch.randn(3, 3, 8, 8)
+    ids = torch.tensor([[0, 3], [0, 1], [1, 2]])
+    mask = torch.zeros(3, 4, dtype=torch.bool).scatter_(1, ids, True)
+    with torch.no_grad():
+        _assert_features_match(loaded(x, patch_indices=ids), model(x, mask))

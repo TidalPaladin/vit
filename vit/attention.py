@@ -2,6 +2,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import torch
@@ -13,9 +14,10 @@ from .initialization import init_linear, trunc_normal_
 from .norm import NormModule, NormType, apply_norm, get_norm_bias, is_layer_norm, make_norm
 from .packed import PackedAttentionBackend, PackedSequence
 from .quantization import linear_forward, qat_linear, quantize_linears
-from .rope import apply_rope
+from .rope import IndexedRotations, apply_rope
 
 
+_HAS_TRITON = torch.version.cuda is not None and find_spec("triton") is not None
 _STATIC_TOKEN_SPECIALIZED_ATTENTION_MIN_BATCH_SIZE = 512
 _QUALIFIED_FLASH_ATTENTION_VERSIONS: frozenset[str] = frozenset()
 TokenSpecializedAttentionCompileMode = Literal["auto", "dynamic", "static", "static_max_autotune"]
@@ -71,8 +73,9 @@ def _apply_flat_rope(q: Tensor, k: Tensor, rope: Tensor | None) -> tuple[Tensor,
     original_dtype = q.dtype
     q_working = q.type_as(rope)
     k_working = k.type_as(rope)
-    sin = sin.unsqueeze(1)
-    cos = cos.unsqueeze(1)
+    if sin.ndim == 2:
+        sin = sin.unsqueeze(1)
+        cos = cos.unsqueeze(1)
     q_rotated = (
         q_working * cos
         + torch.cat((-q_working[..., q.shape[-1] // 2 :], q_working[..., : q.shape[-1] // 2]), dim=-1) * sin
@@ -100,6 +103,59 @@ def _apply_qk_norm(
     assert q_norm_weight is not None and k_norm_weight is not None
     q = apply_norm(q, q_norm_weight, q_norm_bias, qk_eps, use_layer_norm=qk_use_layer_norm)
     k = apply_norm(k, k_norm_weight, k_norm_bias, qk_eps, use_layer_norm=qk_use_layer_norm)
+    return q, k
+
+
+def _self_attention_qk(
+    q: Tensor,
+    k: Tensor,
+    q_norm_weight: Tensor | None,
+    q_norm_bias: Tensor | None,
+    k_norm_weight: Tensor | None,
+    k_norm_bias: Tensor | None,
+    qk_use_layer_norm: bool,
+    qk_eps: float,
+    qk_normalization: bool,
+    rope: Tensor | IndexedRotations | None,
+) -> tuple[Tensor, Tensor]:
+    # Export the portable operator graph. The training kernel uses atomic grid gradients.
+    if (
+        isinstance(rope, IndexedRotations)
+        and rope.fuse_qk
+        and qk_normalization
+        and qk_use_layer_norm
+        and not torch.compiler.is_exporting()
+        and _HAS_TRITON
+        and q.is_cuda
+        and not torch.are_deterministic_algorithms_enabled()
+        and q.shape[-1] == 32
+        and (q.dtype == torch.float32 or (q.dtype == torch.bfloat16 and torch.is_autocast_enabled("cuda")))
+        and q_norm_weight is not None
+        and q_norm_bias is not None
+        and k_norm_weight is not None
+        and k_norm_bias is not None
+    ):
+        from .compass_fused import FusedQK, fused_qk_supported
+
+        if fused_qk_supported(q, k, q_norm_weight, q_norm_bias, k_norm_weight, k_norm_bias, rope.grid, rope.indices):
+            return FusedQK.apply(
+                q, k, q_norm_weight, q_norm_bias, k_norm_weight, k_norm_bias, rope.grid, rope.indices, qk_eps
+            )
+    q, k = _apply_qk_norm(
+        q,
+        k,
+        q_norm_weight,
+        q_norm_bias,
+        k_norm_weight,
+        k_norm_bias,
+        qk_use_layer_norm,
+        qk_eps,
+        qk_normalization,
+    )
+    if rope is not None:
+        rotations = rope.select() if isinstance(rope, IndexedRotations) else rope
+        q = apply_rope(q, rotations)
+        k = apply_rope(k, rotations)
     return q, k
 
 
@@ -148,7 +204,7 @@ def project_qkv_packed(
     qk_use_layer_norm: bool,
     qk_eps: float,
     qk_normalization: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     # fmt: on
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -156,7 +212,7 @@ def project_qkv_packed(
     q, k, v = linear_forward(x, w_in, b_in, qkv_module).chunk(3, dim=-1)
     q = _unfold_head_and_permute(q, head_dim)
     k = _unfold_head_and_permute(k, head_dim)
-    q, k = _apply_qk_norm(
+    q, k = _self_attention_qk(
         q,
         k,
         q_norm_weight,
@@ -166,10 +222,8 @@ def project_qkv_packed(
         qk_use_layer_norm,
         qk_eps,
         qk_normalization,
+        rope,
     )
-    if rope is not None:
-        q = apply_rope(q, rope)
-        k = apply_rope(k, rope)
     v = _unfold_head_and_permute(v, head_dim)
     return q, k, v
 
@@ -197,7 +251,7 @@ def project_token_specialized_qkv_packed(
     qk_use_layer_norm: bool,
     qk_eps: float,
     qk_normalization: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     visual_qkv_module: nn.Linear | None = None,
     # fmt: on
@@ -245,7 +299,7 @@ def project_token_specialized_qkv_packed(
     q, k, v = qkv.chunk(3, dim=-1)
     q = _unfold_head_and_permute(q, head_dim)
     k = _unfold_head_and_permute(k, head_dim)
-    q, k = _apply_qk_norm(
+    q, k = _self_attention_qk(
         q,
         k,
         q_norm_weight,
@@ -255,10 +309,8 @@ def project_token_specialized_qkv_packed(
         qk_use_layer_norm,
         qk_eps,
         qk_normalization,
+        rope,
     )
-    if rope is not None:
-        q = apply_rope(q, rope)
-        k = apply_rope(k, rope)
     v = _unfold_head_and_permute(v, head_dim)
     return q, k, v
 
@@ -338,7 +390,7 @@ def attention_qkv_packed(
     attention_dropout: float,
     dropout: float,
     training: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     out_module: nn.Linear | None = None,
     # fmt: on
@@ -559,7 +611,7 @@ def _attention_token_specialized_qkv_packed_impl(
     attention_dropout: float,
     dropout: float,
     training: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     visual_qkv_module: nn.Linear | None = None,
     out_module: nn.Linear | None = None,
@@ -609,6 +661,13 @@ def _attention_token_specialized_qkv_packed_impl(
 _adapting_token_specialized_attention = torch.compile(fullgraph=True)(_attention_token_specialized_qkv_packed_impl)
 
 
+# Indexed training and dense evaluation have different input structures. Keep their
+# adapting caches independent when alternating resolutions and specialized QKV.
+@torch.compile(fullgraph=True)
+def _indexed_token_specialized_attention(*args: Any) -> Tensor:
+    return _attention_token_specialized_qkv_packed_impl(*args)
+
+
 @torch.compile(fullgraph=True, dynamic=True)
 def _dynamic_token_specialized_attention(*args: Any) -> Tensor:
     return _attention_token_specialized_qkv_packed_impl(*args)
@@ -630,6 +689,8 @@ def _select_token_specialized_attention(
     training: bool,
     compile_mode: TokenSpecializedAttentionCompileMode = "auto",
     static_batch_sizes: tuple[int, ...] | None = None,
+    *,
+    indexed: bool = False,
 ) -> Callable[..., Tensor]:
     if torch.compiler.is_exporting():
         return _attention_token_specialized_qkv_packed_impl
@@ -655,7 +716,7 @@ def _select_token_specialized_attention(
         use_static = use_static and x.shape[0] in static_batch_sizes
     if use_static:
         return _static_token_specialized_attention
-    return _adapting_token_specialized_attention
+    return _indexed_token_specialized_attention if indexed else _adapting_token_specialized_attention
 
 
 def attention_token_specialized_qkv_packed(
@@ -686,14 +747,14 @@ def attention_token_specialized_qkv_packed(
     attention_dropout: float,
     dropout: float,
     training: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     visual_qkv_module: nn.Linear | None = None,
     out_module: nn.Linear | None = None,
     # fmt: on
 ) -> Tensor:
     """Run token-specialized attention with the default automatic compile policy."""
-    attention = _select_token_specialized_attention(x, training)
+    attention = _select_token_specialized_attention(x, training, indexed=isinstance(rope, IndexedRotations))
     return attention(
         # fmt: off
         x,
@@ -817,7 +878,7 @@ def attention_weights_qkv_packed(
     qk_use_layer_norm: bool,
     qk_eps: float,
     qk_normalization: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     # fmt: on
 ) -> Tensor:
@@ -867,7 +928,7 @@ def attention_weights_token_specialized_qkv_packed(
     qk_use_layer_norm: bool,
     qk_eps: float,
     qk_normalization: bool,
-    rope: Tensor | None = None,
+    rope: Tensor | IndexedRotations | None = None,
     qkv_module: nn.Linear | None = None,
     visual_qkv_module: nn.Linear | None = None,
     # fmt: on
@@ -1030,7 +1091,9 @@ class SelfAttention(nn.Module):
             self.out_quantization_config = out_quantization_config
             quantize_linears(self, ("out_proj",), out_quantization_config)
 
-    def forward(self, x: Tensor, attn_mask: Tensor | None = None, rope: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, attn_mask: Tensor | None = None, rope: Tensor | IndexedRotations | None = None
+    ) -> Tensor:
         q_norm_weight, q_norm_bias, k_norm_weight, k_norm_bias, qk_eps = _get_qk_norm_inputs(self.q_norm, self.k_norm)
         if self.visual_norm is not None or self.visual_qkv_proj is not None:
             attention = _select_token_specialized_attention(
@@ -1038,6 +1101,7 @@ class SelfAttention(nn.Module):
                 self.training,
                 self.token_specialized_attention_compile_mode,
                 self.token_specialized_attention_static_batch_sizes,
+                indexed=isinstance(rope, IndexedRotations),
             )
             return attention(
                 # fmt: off
@@ -1142,7 +1206,10 @@ class SelfAttention(nn.Module):
             raise RuntimeError("packed attention does not support token specialization")
         if self.qkv_quantization_config is not None or self.out_quantization_config is not None:
             raise RuntimeError("packed attention does not support quantized attention projections")
-        if rope is not None and rope.shape != (2, x.values.shape[0], self._head_dim):
+        if rope is not None and rope.shape not in (
+            (2, x.values.shape[0], self._head_dim),
+            (2, x.values.shape[0], self.out_proj.in_features // self._head_dim, self._head_dim),
+        ):
             raise ValueError(f"packed RoPE must have shape [2, total_tokens, head_dim], got {tuple(rope.shape)}")
 
         resolved_backend: PackedAttentionBackend = backend
@@ -1194,10 +1261,12 @@ class SelfAttention(nn.Module):
 
     if TYPE_CHECKING:
 
-        def __call__(self, x: Tensor, attn_mask: Tensor | None = None, rope: Tensor | None = None) -> Tensor:
+        def __call__(
+            self, x: Tensor, attn_mask: Tensor | None = None, rope: Tensor | IndexedRotations | None = None
+        ) -> Tensor:
             return self.forward(x, attn_mask, rope)
 
-    def forward_weights(self, x: Tensor, rope: Tensor | None = None) -> Tensor:
+    def forward_weights(self, x: Tensor, rope: Tensor | IndexedRotations | None = None) -> Tensor:
         q_norm_weight, q_norm_bias, k_norm_weight, k_norm_bias, qk_eps = _get_qk_norm_inputs(self.q_norm, self.k_norm)
         if self.visual_norm is not None or self.visual_qkv_proj is not None:
             return attention_weights_token_specialized_qkv_packed(
