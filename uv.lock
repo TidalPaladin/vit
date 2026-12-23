@@ -2259,6 +2259,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "torch" },
     { name = "torchao" },
+    { name = "triton", marker = "sys_platform == 'linux'" },
 ]
 
 [package.optional-dependencies]
@@ -2317,6 +2318,7 @@ requires-dist = [
     { name = "torch", specifier = "==2.15.0" },
     { name = "torchao", specifier = "==0.18.0" },
     { name = "tqdm", marker = "extra == 'benchmarking'", specifier = "==4.70.2" },
+    { name = "triton", marker = "sys_platform == 'linux'", specifier = "==3.9.0" },
 ]
 provides-extras = ["benchmarking", "explainability"]
 

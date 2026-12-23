@@ -4,27 +4,35 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from . import stochastic_depth
 from .attention import CrossAttention, SelfAttention, TokenSpecializedAttentionCompileMode
 from .fused import AdaNormMLP, NormMLP, _MLPIntermediates
 from .initialization import zero_bias_if_present
 from .layer_scale import LayerScale
 from .norm import NormType
 from .packed import PackedAttentionBackend, PackedSequence
+from .rope import IndexedRotations
 
 
-def _select_residual_subset(x: Tensor, drop_path_rate: float, training: bool) -> tuple[Tensor, Tensor | None, float]:
+def _sample_rows(x: Tensor, drop_path_rate: float, training: bool) -> Tensor | None:
     batch_size = x.shape[0]
     if not training or drop_path_rate <= 0.0 or batch_size <= 1:
-        return x, None, 1.0
+        return None
 
     keep_prob = 1.0 - drop_path_rate
     keep_count = int(batch_size * keep_prob)
     keep_count = max(1, min(batch_size, keep_count))
     if keep_count == batch_size:
-        return x, None, 1.0
+        return None
 
-    keep_indices = torch.randperm(batch_size, device=x.device)[:keep_count]
-    residual_scale = float(batch_size / keep_count)
+    return torch.randperm(batch_size, device=x.device)[:keep_count]
+
+
+def _select_residual_subset(x: Tensor, drop_path_rate: float, training: bool) -> tuple[Tensor, Tensor | None, float]:
+    keep_indices = _sample_rows(x, drop_path_rate, training)
+    if keep_indices is None:
+        return x, None, 1.0
+    residual_scale = x.size(0) / keep_indices.size(0)
     return x.index_select(0, keep_indices), keep_indices, residual_scale
 
 
@@ -37,6 +45,38 @@ def _merge_residual_subset(
     if keep_indices is None:
         return x + residual
     return x.flatten(1).index_add(0, keep_indices, residual.flatten(1), alpha=residual_scale).view_as(x)
+
+
+def _split_branch(x: Tensor, ids: Tensor | None) -> tuple[Tensor, Tensor, Tensor | None]:
+    if ids is None:
+        return x, x, None
+    # An outer compiler owns the symbolic keep count. Keep its gather and index_add inline.
+    if x.is_cuda and x.ndim == 3 and x.dtype == torch.float32 and not torch.compiler.is_compiling():
+        return stochastic_depth.split(x, ids)
+    return x, x.index_select(0, ids), None
+
+
+def _merge_branch(x: Tensor, residual: Tensor, ids: Tensor | None, inverse: Tensor | None, scale: nn.Module) -> Tensor:
+    if (
+        inverse is not None
+        and ids is not None
+        and not scale._forward_hooks
+        and not scale._forward_pre_hooks
+        and not scale._backward_pre_hooks
+        and not scale._backward_hooks
+    ):
+        if type(scale) is nn.Identity and residual.dtype == x.dtype:
+            return stochastic_depth.merge(x, residual, ids, inverse, None, None, 0)
+        if (
+            type(scale) is LayerScale
+            and scale.gamma.dtype == x.dtype
+            and (scale.visual_gamma is None or scale.visual_gamma.dtype == x.dtype)
+            and residual.dtype in (x.dtype, torch.bfloat16, torch.float16)
+        ):
+            return stochastic_depth.merge(
+                x, residual, ids, inverse, scale.gamma, scale.visual_gamma, scale.num_global_tokens
+            )
+    return _merge_residual_subset(x, scale(residual), ids, x.size(0) / ids.size(0) if ids is not None else 1.0)
 
 
 def _packed_drop_path_scale(x: PackedSequence, drop_path_rate: float, training: bool) -> float | Tensor:
@@ -292,18 +332,41 @@ class TransformerEncoderLayer(nn.Module):
         if qkv_quantization_config is not None or attn_quantization_config is not None:
             self.self_attention.apply_quantization(qkv_quantization_config, attn_quantization_config)
 
-    def forward(self, x: Tensor, rope: Tensor | None = None, conditioning: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, rope: Tensor | IndexedRotations | None = None, conditioning: Tensor | None = None
+    ) -> Tensor:
+        return self._mlp_residual(self._attention_residual(x, rope), conditioning)
+
+    def _attention_residual(self, x: Tensor, rope: Tensor | IndexedRotations | None) -> Tensor:
         batch_size = x.shape[0]
+        keep_indices = _sample_rows(x, self.drop_path_rate, self.training)
+        shortcut, x_residual, inverse = _split_branch(x, keep_indices)
+        if isinstance(rope, IndexedRotations):
+            rope_residual = IndexedRotations(
+                rope.grid, _subset_batch(rope.indices, keep_indices, batch_size), rope.fuse_qk
+            )
+        else:
+            rope_residual = _subset_batched_rope(rope, keep_indices, batch_size)
+        o = self.self_attention(x_residual, rope=rope_residual)
+        return _merge_branch(shortcut, o, keep_indices, inverse, self.layer_scale_attn)
 
-        x_residual, keep_indices, residual_scale = _select_residual_subset(x, self.drop_path_rate, self.training)
-        rope_residual = _subset_batched_rope(rope, keep_indices, batch_size)
-        o = self.layer_scale_attn(self.self_attention(x_residual, rope=rope_residual))
-        x = _merge_residual_subset(x, o, keep_indices, residual_scale)
-
-        x_residual, keep_indices, residual_scale = _select_residual_subset(x, self.drop_path_rate, self.training)
-        o = self.layer_scale_mlp(_forward_mlp(self.mlp, x_residual, conditioning, keep_indices, batch_size))
-        x = _merge_residual_subset(x, o, keep_indices, residual_scale)
-        return x
+    def _mlp_residual(self, x: Tensor, conditioning: Tensor | None) -> Tensor:
+        ids = _sample_rows(x, self.drop_path_rate, self.training)
+        if (
+            ids is not None
+            and x.dtype == torch.float32
+            and x.ndim == 3
+            and conditioning is None
+            and type(self.mlp) is NormMLP
+            and not torch.compiler.is_compiling()
+            and self.mlp._can_fuse_gemm(x)
+        ):
+            # Compile the gather with the MLP so normalization can read selected rows directly.
+            shortcut, o, inverse = stochastic_depth.selected_mlp(self.mlp, x, ids)
+        else:
+            shortcut, selected, inverse = _split_branch(x, ids)
+            o = _forward_mlp(self.mlp, selected, conditioning, ids, x.shape[0])
+        return _merge_branch(shortcut, o, ids, inverse, self.layer_scale_mlp)
 
     def forward_packed(
         self,
@@ -331,7 +394,9 @@ class TransformerEncoderLayer(nn.Module):
 
     if TYPE_CHECKING:
 
-        def __call__(self, x: Tensor, rope: Tensor | None = None, conditioning: Tensor | None = None) -> Tensor:
+        def __call__(
+            self, x: Tensor, rope: Tensor | IndexedRotations | None = None, conditioning: Tensor | None = None
+        ) -> Tensor:
             return self.forward(x, rope, conditioning)
 
 
