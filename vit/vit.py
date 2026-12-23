@@ -140,6 +140,8 @@ class ViTConfig:
     norm_type: NormType = "rmsnorm"
     qk_normalization: bool = False
     patch_embed_normalization: bool = False
+    patch_pre_norm: NormType | None = field(default=None, kw_only=True)
+    patch_post_norm: NormType | None = field(default=None, kw_only=True)
 
     # Heads
     heads: dict[str, HeadConfigType] = field(default_factory=dict)
@@ -166,6 +168,11 @@ class ViTConfig:
             raise ValueError("Directional rotary variants require pos_enc=rope")
         if self.norm_type not in NORM_TYPE_CHOICES:
             raise ValueError(f"Unsupported norm_type: {self.norm_type}")
+        if self.patch_embed_normalization and self.patch_post_norm is not None:
+            raise ValueError("Choose either patch_embed_normalization or patch_post_norm")
+        for norm in (self.patch_pre_norm, self.patch_post_norm):
+            if norm is not None and norm not in NORM_TYPE_CHOICES:
+                raise ValueError(f"Unsupported patch normalization: {norm}")
         if self.pos_enc == "fourier" and self.hidden_size % 2 != 0:
             raise ValueError(f"hidden_size ({self.hidden_size}) must be even when using Fourier positional encoding")
         if self.conditioning_size is not None and self.conditioning_size <= 0:
@@ -551,12 +558,13 @@ class ViT(nn.Module):
             config.hidden_size,
             config.patch_size,
             config.img_size,
+            pre_norm=config.patch_pre_norm,
             pos_enc=config.pos_enc if config.pos_enc != "rope" else "none",
             **factory_kwargs,
         )
         self.patch_embed_norm = (
-            make_norm(config.hidden_size, config.norm_type, **factory_kwargs)
-            if config.patch_embed_normalization
+            make_norm(config.hidden_size, config.patch_post_norm or config.norm_type, **factory_kwargs)
+            if config.patch_embed_normalization or config.patch_post_norm is not None
             else None
         )
 
