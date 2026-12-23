@@ -21,3 +21,7 @@ configuration, and training-time coordinate augmentation preserve this package's
   dtypes, and available devices.
 - Existing tests cover deterministic seeded augmentation, unseeded training augmentation, and evaluation behavior.
 - `vit/rope.py` carries the same Apache-2.0 identifier as the repository and distribution metadata.
+
+The model forwards `rope_normalize_coords` to the rotary module. Reduced-precision models compute patch centers,
+augmentation, frequencies, and trigonometric functions in FP32 before casting the table to the configured dtype.
+This changes numerical results for reduced precision and for previously ignored non-default normalization modes.
