@@ -33,7 +33,7 @@ from .norm import NORM_TYPE_CHOICES, NormType, make_norm
 from .packed import PackedAttentionBackend, PackedSequence
 from .patch_embed import PatchEmbed2d, PatchEmbed3d
 from .pos_enc import PositionEncoder
-from .rope import RopePositionEmbedding, RopeVariant
+from .rope import IndexedRotations, RopePositionEmbedding, RopeVariant
 from .tokens import apply_mask, create_mask
 from .transformer import CrossAttentionTransformer, TransformerDecoderLayer, TransformerEncoderLayer
 
@@ -874,6 +874,41 @@ class ViT(nn.Module):
             return rope
         return torch.stack([apply_mask(mask, row.expand(mask.shape[0], -1, -1))[:, None] for row in rope])
 
+    def _encoder_rotations(
+        self,
+        tokenized_size: Sequence[int],
+        mask: Tensor | None,
+        rope_seed: int | None,
+        visible: int,
+        patch_indices: Tensor | None = None,
+    ) -> Iterator[Tensor | IndexedRotations | None]:
+        """Share the grid across examples unless projecting selected coordinates costs less."""
+        if self.rope is None or self.rope.variant != "compass":
+            table = self.prepare_rotations(tokenized_size, mask, rope_seed)
+            if table is not None and patch_indices is not None:
+                table = table[:, patch_indices].unsqueeze(2)
+            yield from (table,) * len(self.blocks)
+            return
+
+        if len(tokenized_size) != 2:
+            raise ValueError(f"RoPE not supported for non-2D input, got {tokenized_size}")
+        height, width = tokenized_size
+        coords = self.rope.coordinates(height, width, rope_seed)
+        indices = patch_indices
+        if mask is not None:
+            if mask.shape[0] * visible < coords.shape[0]:
+                selected = apply_mask(mask, coords.expand(mask.shape[0], -1, -1))
+                for i in range(len(self.blocks)):
+                    yield self.rope.project(selected, i)
+                return
+            # Ragged masks pad with row zero, whose zero coordinates give identity rotations.
+            rows = torch.arange(1, coords.shape[0] + 1, device=coords.device)
+            indices = apply_mask(mask, rows.expand(mask.shape[0], -1).unsqueeze(-1)).squeeze(-1)
+            coords = nn.functional.pad(coords, (0, 0, 1, 0))
+
+        for grid in self.rope.compass_grid(coords).unbind(0):
+            yield grid if indices is None else IndexedRotations(grid, indices)
+
     def block_rotations(self, prepared: Tensor | None, layer: int) -> Tensor | None:
         if self.rope is not None and self.rope.variant == "compass" and prepared is not None:
             return self.rope.project(prepared, layer)
@@ -1059,12 +1094,27 @@ class ViT(nn.Module):
         rope_seed: int | None = None,
         output_norm: bool = True,
         conditioning: Tensor | None = None,
+        *,
+        patch_indices: Tensor | None = None,
     ) -> ViTFeatures:
         self._validate_conditioning(conditioning)
 
         # Prepare transformer input
         tokenized_size = self.stem.tokenized_size(x.shape[2:])
-        x = self.stem(x)
+        if patch_indices is not None:
+            if self.config.adaptive_context:
+                raise ValueError("Adaptive context requires a Boolean mask instead of patch_indices")
+            if mask is not None:
+                raise ValueError("Specify either mask or patch_indices, not both")
+            if not isinstance(self.stem, PatchEmbed2d):
+                raise ValueError("patch_indices requires a 2D patch embedding")
+            x = self.stem(x, patch_indices=patch_indices)
+        elif mask is not None and isinstance(self.stem, PatchEmbed2d) and not self.config.adaptive_context:
+            x, patch_indices = self.stem.forward_masked(x, mask)
+            if patch_indices is not None:
+                mask = None
+        else:
+            x = self.stem(x)
         x = self.normalize_patch_embeddings(x)
         x = apply_mask(mask, x) if mask is not None else x
         merge = None
@@ -1079,15 +1129,16 @@ class ViT(nn.Module):
             grid = self.rope.coordinates(tokenized_size[0], tokenized_size[1], rope_seed)
             coordinates = merge.pool(apply_mask(mask, grid.expand(mask.shape[0], -1, -1)))
             prepared = coordinates if self.rope.variant == "compass" else self.rope.project(coordinates).unsqueeze(2)
+            rotations: Iterator[Tensor | IndexedRotations | None] = (
+                self.block_rotations(prepared, i) for i in range(len(self.blocks))
+            )
         else:
-            prepared = self.prepare_rotations(tokenized_size, mask, rope_seed)
+            rotations = self._encoder_rotations(tokenized_size, mask, rope_seed, x.shape[1], patch_indices)
         pooled = x
         x = self.add_prefix_tokens(x)
 
-        # Apply transformer
-        for i, block in enumerate(self.blocks):
+        for block, rope in zip(self.blocks, rotations, strict=True):
             assert isinstance(block, TransformerEncoderLayer)
-            rope = self.block_rotations(prepared, i)
             if self.config.activation_checkpointing and self.training:
                 x = cast(Tensor, checkpoint(block, x, rope, conditioning, use_reentrant=False))
             else:
@@ -1109,8 +1160,10 @@ class ViT(nn.Module):
             rope_seed: int | None = None,
             output_norm: bool = True,
             conditioning: Tensor | None = None,
+            *,
+            patch_indices: Tensor | None = None,
         ) -> ViTFeatures:
-            return self.forward(x, mask, rope_seed, output_norm, conditioning)
+            return self.forward(x, mask, rope_seed, output_norm, conditioning, patch_indices=patch_indices)
 
     @torch.no_grad()
     def _reshape_attention_weights(

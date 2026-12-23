@@ -93,6 +93,37 @@ features = model(x)  # ViTFeatures, unchanged from the shared-path model
 Both specialization options default to disabled. Specialized parameters are cloned from their shared counterparts at
 initialization, so enabling the feature does not change the initial function before the paths receive separate updates.
 
+On Ampere and newer NVIDIA GPUs, SwiGLU training with BF16 autocast can fuse activation and
+dropout into both projections. Backward regenerates the hidden dropout mask while computing the
+FC2 input gradient. The kernels use fixed tiles without GEMM autotuning. Shared and specialized
+norms, optional biases and dropout rates from zero up to but excluding one are supported.
+Both hidden and intermediate widths must be multiples of 64. Dropout samples can differ from
+earlier implementations, including at the same training seed.
+
+Evaluation, export, other precisions, unaligned widths, adaptive modulation, gate clipping,
+extra gate bias, quantization and explicit GLU autotuning keep their existing paths.
+The token-specialized CUDA MLP still compiles both norms with the projections when eligible.
+See the [training measurements](benchmark_results/swiglu/production.md).
+
+On CUDA with BF16 autocast, the standard disjoint 2D stem for RoPE or no positional encoding
+uses a compiled linear projection with the existing convolution weights. In eager ViT calls, a
+Boolean mask with the same positive number of visible patches per image selects patches before
+projection. Ragged masks retain dense convolution and padding. The 3D stem is unchanged.
+
+For full-graph compilation or export of masked 2D inputs, call `model(images, patch_indices=indices)`.
+Supply zero-based, row-major patch IDs as an int64 tensor of shape `[batch, visible]` on the image
+device. IDs must be in bounds. Output order follows the supplied IDs. Use ascending indices to
+match the Boolean mask order. Pass only one of `mask` and `patch_indices`. Explicit indices avoid
+the host synchronization needed to determine a Boolean mask's output length. Compass reuses
+the same indices for rotations. See the [stem measurements](benchmark_results/patch_embedding/README.md).
+
+With stochastic depth enabled, each dense encoder branch samples its own examples without replacement.
+Attention selects the matching RoPE rows. On CUDA with a three-dimensional FP32 residual stream,
+compiled helpers reuse an inverse row map to merge the scaled residual and accumulate input gradients.
+Eligible BF16 SwiGLU MLPs compile selection with normalization. Attention keeps its existing compilation
+policy. CPU, export and an outer `torch.compile` use standard PyTorch indexing. Evaluation and inactive
+stochastic depth bypass sampling. See the [branch measurements](benchmark_results/stochastic_depth/README.md).
+
 Token-specialized attention exposes four compilation policies:
 
 | Mode | Runtime behavior |
@@ -370,6 +401,13 @@ Keep `pos_enc="rope"` and select `rope_variant` in `ViTConfig`. The default `"ax
   `rope_spiral_scale` defaults to 1.5.
 - `"compass"` implements [Compass-RoPE](https://proceedings.mlr.press/v306/min26f.html).
   Each layer and head learns polar frequencies. Set `rope_compass_dft=False` to disable intra-head DFT mixing.
+  The dense encoder computes one rotation per feature pair on the shared image grid. Masked attention selects
+  the rows for each image after stochastic depth selects the active examples. The Boolean mask fallback can project sparse batches
+  directly when fewer positions are visible than the grid has cells.
+  For indexed Compass with 32 features per head, CUDA can fuse Q/K LayerNorm and rotation in both passes.
+  This path uses Triton with FP32 weights and FP32 inputs or BF16 autocast. The backward kernel uses atomic
+  additions for shared grid gradients. Deterministic mode, unsupported layouts and `torch.export` use PyTorch
+  operators. See the [Compass layer benchmark](benchmark/README.md#compass-self-attention).
 
 Both use the model's normalized patch centers, period base and seeded coordinate augmentation.
 For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`
