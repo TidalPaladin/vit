@@ -145,6 +145,8 @@ match the Boolean mask order. Pass only one of `mask` and `patch_indices`. Expli
 the host synchronization needed to determine a Boolean mask's output length. Compass reuses
 the same indices for rotations. See the [stem measurements](benchmark_results/patch_embedding/README.md).
 
+For recurrent encoders, see [Combine looping and sparse patches](#combine-looping-and-sparse-patches).
+
 With stochastic depth enabled, each dense encoder branch samples its own examples without replacement.
 Attention selects the matching RoPE rows. On CUDA with a three-dimensional FP32 residual stream,
 compiled helpers reuse an inverse row map to merge the scaled residual and accumulate input gradients.
@@ -214,6 +216,8 @@ Packed attention is an opt-in Linux NVIDIA CUDA path for BF16 or FP16 on Ampere-
 as contiguous values and CUDA `int32` cumulative sequence offsets. Dense `ViT.forward()` and `ViTFeatures` behavior is
 unchanged.
 
+For looped models, [group images by visible patch count](#combine-looping-and-sparse-patches).
+
 Use `forward_packed` when images have the same spatial size but only a variable subset of patches is valid:
 
 ```python
@@ -239,7 +243,7 @@ jagged at the SDPA boundary.
 `backend="pytorch"` selects the PyTorch jagged NestedTensor SDPA path. Its full-graph dynamic helper adapts
 to changes in total tokens, batch count, and sequence lengths. `backend="flash_attention"` is explicit and raises an
 installation, compatibility, or qualification error unless the installed version passed the production gate. The
-default installation does not add FlashAttention. Packed execution rejects token specialization, conditioned MLPs,
+default installation does not add FlashAttention. Packed execution rejects recurrence, token specialization, conditioned MLPs,
 quantization, `torch.export`, 3D inputs, FP32, pre-Ampere GPUs, and explainability tracing. The path supports activation
 checkpointing and sequence-level stochastic depth, including a finite zero residual scale at a drop-path rate of one.
 
@@ -476,6 +480,54 @@ its pre-norms, Q/K norms and LayerScale parameters. The configured pass count th
 budget. Shared norms allow longer budgets. With depth scaling, each residual branch receives an extra
 factor of `sqrt(physical_depth / effective_depth)`. For progressive training, `last_iteration_gain`
 scales both residuals of the last core pass from zero to one. The pass still runs at zero.
+
+#### Combine looping and sparse patches
+
+Choose the visible patches once per image. Each pass processes the same selected sequence.
+The selected positions can differ between images. RoPE uses the original grid coordinates on
+every pass. Changing the loop budget changes depth. It does not prune more patches.
+
+| Input or task | Recommended interface |
+| --- | --- |
+| Same visible count, different locations | Use `model(images, mask=visible, iterations=k)`. A Boolean `True` keeps a patch. |
+| Compiled or exported sparse 2D forward | Use `model(images, patch_indices=ids, iterations=k)` with a fixed budget. |
+| Supervise several sparse exits | Use `model.forward_iterations(images, patch_indices=ids)` to reuse the prefix and core state. |
+| Different visible counts | Group images by exact count before the forward pass. Run each group with its own index tensor. |
+| Stop individual images between passes | The split stages currently accept unmasked inputs only. For sparse inputs, group by a known budget and visible count. |
+| Packed variable-length sequences | `forward_packed` and `encode_packed` require a non-recurrent encoder. |
+
+For 2D inputs, use unique, in-bounds, zero-based patch IDs in row-major grid coordinates.
+Exclude CLS and register tokens. Supply either a mask or indices. A ragged Boolean mask pads
+shorter sequences to the longest one. Those padding tokens participate in attention and can
+change the output. Do not pad index rows with duplicate IDs.
+
+The example groups three images from an 8 × 8 patch grid. It keeps the original image order
+and returns each image's patch IDs alongside the corresponding visual features.
+
+```python
+from collections import defaultdict
+
+import torch
+
+patches = [[0, 7, 56, 63], [9, 18], [1, 6, 57, 62]]
+groups = defaultdict(list)
+for row, ids in enumerate(patches):
+    groups[len(ids)].append(row)
+
+model.eval()
+results = [None] * len(patches)
+with torch.inference_mode():
+    for rows in groups.values():
+        ids = torch.tensor([patches[row] for row in rows], device=images.device, dtype=torch.long)
+        features = model(images[rows], patch_indices=ids, iterations=2)
+        for row, positions, tokens in zip(rows, ids, features.visual_tokens, strict=True):
+            results[row] = (positions, tokens)
+```
+
+For dense prediction, scatter these tokens back to their original positions and retain a validity
+mask for missing locations. Keep grouping outside compiled or exported graphs. If you control the
+mask sampler, a common visible count avoids small batches and extra input shapes. During training,
+weight each group's mean loss by its share of the batch for an image-averaged objective.
 
 #### Continue inference from a selected exit
 
