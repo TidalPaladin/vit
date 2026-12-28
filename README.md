@@ -66,6 +66,34 @@ features = model(x)
 logits = model.heads["cls"](features.visual_tokens)  # B, 10
 ```
 
+### Initialization for training from scratch
+
+The following options change the starting weights of a new encoder. They add no checkpoint keys.
+The defaults keep the original initialization. For looped checkpoints, preserve the residual scaling setting
+when loading weights because it also determines the gains on later passes.
+
+```python
+from dataclasses import replace
+
+experiment = replace(
+    config,
+    patch_init="orthogonal",
+    residual_init="depth_scaled",
+    layer_scale=0.1,
+)
+model = experiment.instantiate()
+```
+
+- `patch_init="standard"` uses bounded normal weights. `"orthogonal"` applies reduced QR to the flattened 2D
+  or 3D patch projection and preserves its Frobenius norm. The columns are orthogonal for expansion and the rows
+  are orthogonal for compression. Patch stride and masking stay unchanged.
+- `residual_init="zero"` zeros the attention output and unconditioned MLP output. `"depth_scaled"` divides the
+  original random output weights by `sqrt(2 * l)` in encoder block `l`, counting from one. AdaLN retains its
+  configured gate. LayerScale remains an independent setting.
+
+These options reuse the original random draws. Cross-attention and decoder output projections retain their
+existing initialization. In a teacher-student setup, construct the student before copying it to the teacher.
+
 ### Global and visual token pathways
 
 By default, CLS, register, and visual tokens share every encoder parameter. Token specialization can give the
@@ -413,3 +441,64 @@ Both use the model's normalized patch centers, period base and seeded coordinate
 For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`
 as `rope` to `encode_packed`. Other variants expect shared sine and cosine tables.
 Use `model.prepare_rope(grid, layer=i)` to inspect one layer. Train new variants before comparing accuracy.
+
+### Looped encoders
+
+A looped encoder runs a prefix once, repeats a contiguous group of blocks, then runs an optional suffix.
+`depth` counts distinct blocks. The effective depth is
+`depth + (recurrent_iterations - 1) * recurrent_blocks`. By default, each block runs once.
+
+```python
+from dataclasses import replace
+
+looped = replace(
+    config,
+    depth=6,
+    recurrent_blocks=2,
+    recurrent_iterations=4,
+    separate_iteration_norms=True,
+    residual_init="depth_scaled",
+)
+model = looped.instantiate()
+final = model(images)                       # 4 + 2 * 4 = 12 blocks
+short = model(images, iterations=2)         # 4 + 2 * 2 = 8 blocks
+exits = model.forward_iterations(images)    # four ViTFeatures in execution order
+```
+
+Use `recurrent_blocks=depth` to repeat the whole stack. Set `recurrent_suffix_blocks` to reserve
+independent blocks after the core. For example, eight distinct blocks, a two-block core, two suffix
+blocks and three passes execute 4 + 2 × 3 + 2 blocks. Each requested exit runs the suffix on its own
+branch. A final-only call runs the suffix once. Only the raw core state continues to the next pass.
+
+Each shared parameter has one checkpoint entry and accumulates gradients from all uses. Dropout and
+stochastic depth draw fresh masks per execution. With `separate_iteration_norms=True`, each pass owns
+its pre-norms, Q/K norms and LayerScale parameters. The configured pass count then limits the runtime
+budget. Shared norms allow longer budgets. With depth scaling, each residual branch receives an extra
+factor of `sqrt(physical_depth / effective_depth)`. For progressive training, `last_iteration_gain`
+scales both residuals of the last core pass from zero to one. The pass still runs at zero.
+
+#### Continue inference from a selected exit
+
+For unmasked dense inference, use the stages in `vit.recurrent`. The caller chooses the stopping
+rule and tracks original row indices. The example continues only selected images after pass one.
+
+```python
+import torch
+from vit.recurrent import InitialEncoder, RecurrentStep
+
+model.eval()
+with torch.inference_mode():
+    state, tables = InitialEncoder(model)(images)
+    state, first = RecurrentStep(model, iteration=1)(state, tables)
+    keep = torch.arange(0, len(images), 2, device=images.device)
+    state, second = RecurrentStep(model, iteration=2)(state[keep], tables)
+    result = first.index_copy(0, keep, second)
+```
+
+The readout contains all tokens in the usual prefix and patch order. Keep the rotation tables unchanged.
+For conditioned models, supply conditioning to each stage and select its rows with the same indices.
+Export the complete model for a fixed budget, or export the prefix and one step per pass with
+`torch.export.export`. Use a dynamic first dimension on the state for varying active batch sizes.
+See [the split export test](tests/test_recurrence.py) for the shape specification. Masked inputs and
+patch indices use the full model or `forward_iterations`. Packed execution, attention tracing
+and explainability tracing do not support recurrence.
