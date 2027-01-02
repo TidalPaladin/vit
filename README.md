@@ -531,6 +531,14 @@ its pre-norms, Q/K norms and LayerScale parameters. The configured pass count th
 budget. Shared norms allow longer budgets. With depth scaling, each residual branch receives an extra
 factor of `sqrt(physical_depth / effective_depth)`. For progressive training, `last_iteration_gain`
 scales both residuals of the last core pass from zero to one. The pass still runs at zero.
+With depth scaling, the suffix counts that pass in proportion to its gain.
+
+With separate iteration norms, compile the whole encoder with `torch.compile(model)` or `model.compile()`.
+If you compile an attention or MLP submodule in place, the first pass uses that compiled callable.
+Later passes use eager execution for the copied submodule so that it reads the correct weights.
+Do not replace core submodules or their bound `forward` methods with compiled wrappers.
+These wrappers can change parameter paths or bypass per-pass weights.
+For FSDP2 multi-exit training, call `register_fsdp_forward_method(model, "forward_iterations")` from `torch.distributed.fsdp` after sharding the model.
 
 #### Combine looping and sparse patches
 
@@ -599,6 +607,8 @@ with torch.inference_mode():
 ```
 
 The readout contains all tokens in the usual prefix and patch order. Keep the rotation tables unchanged.
+Each exported stage stores only the weights it uses. Create stages after loading and moving the model.
+Use tables from the same prefix execution. The step checks their shape but cannot detect different grids with the same token count.
 For conditioned models, supply conditioning to each stage and select its rows with the same indices.
 Export the complete model for a fixed budget, or export the prefix and one step per pass with
 `torch.export.export`. Use a dynamic first dimension on the state for varying active batch sizes.
