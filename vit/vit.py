@@ -27,14 +27,14 @@ from .head import (
     UpsampleHead,
     UpsampleHeadConfig,
 )
-from .initialization import trunc_normal_
+from .initialization import orthogonalize_patch_, trunc_normal_
 from .norm import NORM_TYPE_CHOICES, NormType, make_norm
 from .packed import PackedAttentionBackend, PackedSequence
 from .patch_embed import PatchEmbed2d, PatchEmbed3d
 from .pos_enc import PositionEncoder
 from .rope import IndexedRotations, RopePositionEmbedding, RopeVariant
 from .tokens import apply_mask, create_mask
-from .transformer import CrossAttentionTransformer, TransformerDecoderLayer, TransformerEncoderLayer
+from .transformer import CrossAttentionTransformer, TransformerDecoderLayer, TransformerEncoderLayer, _pass_block
 
 
 HeadConfigType = HeadConfig | AttentivePoolHeadConfig | TransposedConv2dHeadConfig | UpsampleHeadConfig
@@ -155,8 +155,40 @@ class ViTConfig:
     rope_spiral_scale: float = 1.5
     rope_compass_dft: bool = True
 
+    patch_init: Literal["standard", "orthogonal"] = "standard"
+    residual_init: Literal["zero", "depth_scaled"] = "zero"
+    # Depth counts distinct blocks. The recurrent core can precede independent output blocks.
+    recurrent_blocks: int = 0
+    recurrent_iterations: int = 1
+    separate_iteration_norms: bool = False
+    recurrent_suffix_blocks: int = 0
+
+    def _validate_encoder_options(self) -> None:
+        if type(self.separate_iteration_norms) is not bool:
+            raise ValueError("separate_iteration_norms must be a boolean")
+        if type(self.recurrent_blocks) is not int or not 0 <= self.recurrent_blocks <= self.depth:
+            raise ValueError("recurrent_blocks must be between zero and depth")
+        suffix = self.recurrent_suffix_blocks
+        if (
+            type(suffix) is not int
+            or not 0 <= suffix <= self.depth - self.recurrent_blocks
+            or (suffix and not self.recurrent_blocks)
+        ):
+            raise ValueError("recurrent_suffix_blocks must fit after a recurrent core")
+        if type(self.recurrent_iterations) is not int or self.recurrent_iterations < 1:
+            raise ValueError("recurrent_iterations must be a positive integer")
+        if self.separate_iteration_norms and (not self.recurrent_blocks or self.recurrent_iterations < 2):
+            raise ValueError("separate_iteration_norms requires a repeated core")
+        if not self.recurrent_blocks and self.recurrent_iterations != 1:
+            raise ValueError("multiple iterations require recurrent_blocks")
+        if self.patch_init not in ("standard", "orthogonal"):
+            raise ValueError(f"Unsupported patch_init: {self.patch_init}")
+        if self.residual_init not in ("zero", "depth_scaled"):
+            raise ValueError(f"Unsupported residual_init: {self.residual_init}")
+
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
+        self._validate_encoder_options()
         if self.hidden_size % self.num_attention_heads != 0:
             raise ValueError(
                 f"hidden_size ({self.hidden_size}) must be divisible by "
@@ -534,6 +566,8 @@ class ViT(nn.Module):
     ):
         factory_kwargs = {"device": device, "dtype": config.dtype}
         super().__init__()
+        # Object-tagged training YAML bypasses dataclass __post_init__.
+        config._validate_encoder_options()
         self._config = config
         self._packed_quantization_enabled = any(
             quantization_config is not None
@@ -554,6 +588,8 @@ class ViT(nn.Module):
             pos_enc=config.pos_enc if config.pos_enc != "rope" else "none",
             **factory_kwargs,
         )
+        if config.patch_init == "orthogonal":
+            orthogonalize_patch_(self.stem.patch.weight)
         self.patch_embed_norm = (
             make_norm(config.hidden_size, config.norm_type, **factory_kwargs)
             if config.patch_embed_normalization
@@ -603,6 +639,23 @@ class ViT(nn.Module):
                 for block_index in range(config.depth)
             ]
         )
+        self.iteration_params = nn.ModuleList()
+        if config.separate_iteration_norms:
+            # Pass one owns the original norms and scales. Reuse all projection parameters.
+            end = config.depth - config.recurrent_suffix_blocks
+            for _ in range(config.recurrent_iterations - 1):
+                for block in self.blocks[end - config.recurrent_blocks : end]:
+                    self.iteration_params.append(
+                        nn.ParameterDict(
+                            {
+                                name.replace(".", "__"): nn.Parameter(
+                                    param.detach().clone(), requires_grad=param.requires_grad
+                                )
+                                for name, param in block.named_parameters()
+                                if "norm" in name or name.startswith("layer_scale_")
+                            }
+                        )
+                    )
         self.output_norm = make_norm(config.hidden_size, config.norm_type, device=device, dtype=config.dtype)
 
         self.mlp_requires_grad_(self.config.mlp_requires_grad)
@@ -646,7 +699,7 @@ class ViT(nn.Module):
         attn_quantization_config: Any | None,
         device: torch.device | None,
     ) -> TransformerEncoderLayer:
-        if self.config.token_specialization_enabled:
+        if self.config.token_specialization_enabled or self.config.residual_init == "depth_scaled":
             return self.create_encoder_layer(
                 mlp_quantization_config,
                 qkv_quantization_config,
@@ -706,6 +759,7 @@ class ViT(nn.Module):
             num_global_tokens=self.config.num_global_tokens,
             specialize_global_token_norms=self.config.specialize_global_token_norms,
             specialize_global_token_qkv=specialize_global_token_qkv,
+            residual_depth=block_index + 1 if self.config.residual_init == "depth_scaled" else None,
             token_specialized_attention_compile_mode=compile_mode,
             token_specialized_attention_static_batch_sizes=static_batch_sizes,
         )
@@ -926,6 +980,8 @@ class ViT(nn.Module):
             raise ValueError("conditioning is required when config.conditioning_size is set")
 
     def _validate_packed_execution(self) -> None:
+        if self.config.recurrent_blocks:
+            raise RuntimeError("packed execution does not support recurrence")
         if torch.compiler.is_exporting():
             raise RuntimeError("packed ViT execution does not support torch.export")
         if _EXPLAINABILITY_TRACE_ACTIVE.get():
@@ -954,6 +1010,7 @@ class ViT(nn.Module):
         RoPE is configured, ``rope`` must contain sine/cosine rows aligned with
         ``visual_features.values``.
         """
+        self._validate_packed_execution()
         normalized = visual_features.with_values(self.normalize_patch_embeddings(visual_features.values))
         return self._encode_packed_normalized(
             normalized,
@@ -972,7 +1029,6 @@ class ViT(nn.Module):
         output_norm: bool,
         backend: PackedAttentionBackend,
     ) -> PackedViTFeatures:
-        self._validate_packed_execution()
         if self.rope is not None and rope is None:
             raise ValueError("packed RoPE values are required when the ViT uses RoPE")
         if self.rope is None and rope is not None:
@@ -1080,16 +1136,15 @@ class ViT(nn.Module):
             backend=backend,
         )
 
-    def forward(
+    def _prepare_encoder(
         self,
         x: Tensor,
         mask: Tensor | None = None,
         rope_seed: int | None = None,
-        output_norm: bool = True,
         conditioning: Tensor | None = None,
         *,
         patch_indices: Tensor | None = None,
-    ) -> ViTFeatures:
+    ) -> tuple[Tensor, Sequence[int], Iterator[Tensor | IndexedRotations | None]]:
         self._validate_conditioning(conditioning)
 
         # Prepare transformer input
@@ -1113,16 +1168,165 @@ class ViT(nn.Module):
         rotations = self._encoder_rotations(
             tokenized_size, mask, rope_seed, x.shape[1] - self.prefix_length, patch_indices
         )
-        for block, rope in zip(self.blocks, rotations, strict=True):
-            assert isinstance(block, TransformerEncoderLayer)
-            if self.config.activation_checkpointing and self.training:
-                x = cast(Tensor, checkpoint(block, x, rope, conditioning, use_reentrant=False))
-            else:
-                x = block(x, rope=rope, conditioning=conditioning)
+        return x, tokenized_size, rotations
 
-        # Prepare output
-        x = self.output_norm(x) if output_norm else x
-        return ViTFeatures(x, self.config.num_register_tokens, self.config.num_cls_tokens, tokenized_size)
+    def _run_blocks(
+        self,
+        x: Tensor,
+        rotations: tuple[Tensor | IndexedRotations | None, ...],
+        start: int,
+        stop: int,
+        iteration: int,
+        conditioning: Tensor | None = None,
+        ramp: float = 1.0,
+        depth_offset: float = 0,
+    ) -> Tensor:
+        for index in range(start, stop):
+            block = self.blocks[index]
+            assert isinstance(block, TransformerEncoderLayer)
+            # The stored projection already has scale 1/sqrt(2 * physical_depth).
+            gain = 1.0
+            offset = iteration * self.config.recurrent_blocks + depth_offset
+            if offset and self.config.residual_init == "depth_scaled":
+                gain = math.sqrt((index + 1) / (index + 1 + offset))
+            gain *= ramp
+            rope = rotations[index]
+            if iteration and self.config.separate_iteration_norms:
+                slot = (iteration - 1) * self.config.recurrent_blocks + index - start
+                group = self.iteration_params[slot]
+                assert isinstance(group, nn.ParameterDict)
+                if type(block).forward is not TransformerEncoderLayer.forward:
+                    # Custom forwards can read norms before or after calling super().
+                    block = _pass_block(block, group)
+                else:
+                    if self.config.activation_checkpointing and self.training:
+                        x = cast(Tensor, checkpoint(block, x, rope, conditioning, gain, group, use_reentrant=False))
+                    else:
+                        x = block(x, rope, conditioning, gain, group)
+                    continue
+            if self.config.activation_checkpointing and self.training:
+                x = cast(Tensor, checkpoint(block, x, rope, conditioning, gain, use_reentrant=False))
+            elif gain == 1.0:
+                x = block(x, rope=rope, conditioning=conditioning)
+            else:
+                x = block(x, rope=rope, conditioning=conditioning, residual_gain=gain)
+        return x
+
+    def forward_iterations(
+        self,
+        x: Tensor,
+        mask: Tensor | None = None,
+        rope_seed: int | None = None,
+        *,
+        iterations: int | None = None,
+        last_iteration_gain: float = 1.0,
+        collect_all: bool = True,
+        output_norm: bool = True,
+        conditioning: Tensor | None = None,
+        patch_indices: Tensor | None = None,
+    ) -> tuple[ViTFeatures, ...]:
+        """Run the prefix once and return normalized exits without normalizing the recurrent state."""
+        return self._forward_iterations(
+            x,
+            mask,
+            rope_seed,
+            iterations=iterations,
+            last_iteration_gain=last_iteration_gain,
+            collect_all=collect_all,
+            output_norm=output_norm,
+            conditioning=conditioning,
+            patch_indices=patch_indices,
+        )
+
+    def _forward_iterations(
+        self,
+        x: Tensor,
+        mask: Tensor | None = None,
+        rope_seed: int | None = None,
+        *,
+        iterations: int | None = None,
+        last_iteration_gain: float = 1.0,
+        collect_all: bool = True,
+        output_norm: bool = True,
+        conditioning: Tensor | None = None,
+        patch_indices: Tensor | None = None,
+    ) -> tuple[ViTFeatures, ...]:
+        if not self.config.recurrent_blocks and last_iteration_gain != 1:
+            raise ValueError("last_iteration_gain requires a recurrent core")
+        if not 0 <= last_iteration_gain <= 1:
+            raise ValueError("last_iteration_gain must be in [0, 1]")
+        count = self.config.recurrent_iterations if iterations is None else iterations
+        if type(count) is not int or count < 1 or (not self.config.recurrent_blocks and count != 1):
+            raise ValueError("iterations must be positive and multiple passes require recurrent_blocks")
+        if self.config.separate_iteration_norms and count > self.config.recurrent_iterations:
+            raise ValueError("Requested more passes than available iteration norms")
+        x, size, tables = self._prepare_encoder(x, mask, rope_seed, conditioning, patch_indices=patch_indices)
+        if not self.config.recurrent_blocks:
+            for block, rope in zip(self.blocks, tables, strict=True):
+                assert isinstance(block, TransformerEncoderLayer)
+                if self.config.activation_checkpointing and self.training:
+                    x = cast(Tensor, checkpoint(block, x, rope, conditioning, use_reentrant=False))
+                else:
+                    x = block(x, rope=rope, conditioning=conditioning)
+            value = self.output_norm(x) if output_norm else x
+            return (ViTFeatures(value, self.config.num_register_tokens, self.config.num_cls_tokens, size),)
+        rotations = tuple(tables)
+        end = len(self.blocks) - self.config.recurrent_suffix_blocks
+        start = end - self.config.recurrent_blocks
+        x = self._run_blocks(x, rotations, 0, start, 0, conditioning)
+        outputs = []
+        for step in range(count):
+            x = self._run_blocks(
+                x,
+                rotations,
+                start,
+                end,
+                step,
+                conditioning,
+                last_iteration_gain if step + 1 == count else 1.0,
+            )
+            if collect_all or step + 1 == count:
+                value = (
+                    self._run_blocks(
+                        x,
+                        rotations,
+                        end,
+                        len(self.blocks),
+                        0,
+                        conditioning,
+                        depth_offset=(step + (last_iteration_gain - 1 if step + 1 == count else 0))
+                        * self.config.recurrent_blocks,
+                    )
+                    if self.config.recurrent_suffix_blocks
+                    else x
+                )
+                value = self.output_norm(value) if output_norm else value
+                outputs.append(ViTFeatures(value, self.config.num_register_tokens, self.config.num_cls_tokens, size))
+        return tuple(outputs)
+
+    def forward(
+        self,
+        x: Tensor,
+        mask: Tensor | None = None,
+        rope_seed: int | None = None,
+        output_norm: bool = True,
+        conditioning: Tensor | None = None,
+        *,
+        patch_indices: Tensor | None = None,
+        iterations: int | None = None,
+        last_iteration_gain: float = 1.0,
+    ) -> ViTFeatures:
+        return self._forward_iterations(
+            x,
+            mask,
+            rope_seed,
+            iterations=iterations,
+            last_iteration_gain=last_iteration_gain,
+            collect_all=False,
+            output_norm=output_norm,
+            conditioning=conditioning,
+            patch_indices=patch_indices,
+        )[0]
 
     if TYPE_CHECKING:
 
@@ -1135,8 +1339,19 @@ class ViT(nn.Module):
             conditioning: Tensor | None = None,
             *,
             patch_indices: Tensor | None = None,
+            iterations: int | None = None,
+            last_iteration_gain: float = 1.0,
         ) -> ViTFeatures:
-            return self.forward(x, mask, rope_seed, output_norm, conditioning, patch_indices=patch_indices)
+            return self.forward(
+                x,
+                mask,
+                rope_seed,
+                output_norm,
+                conditioning,
+                patch_indices=patch_indices,
+                iterations=iterations,
+                last_iteration_gain=last_iteration_gain,
+            )
 
     @torch.no_grad()
     def _reshape_attention_weights(
@@ -1162,6 +1377,8 @@ class ViT(nn.Module):
         mask: Tensor | None = None,
         rope_seed: int | None = None,
     ) -> dict[str, Tensor]:
+        if self.config.recurrent_blocks:
+            raise RuntimeError("attention tracing does not support recurrence")
         self._validate_conditioning(conditioning)
 
         # Prepare transformer input
@@ -1184,11 +1401,19 @@ class ViT(nn.Module):
         return weights
 
     def mlp_requires_grad_(self, requires_grad: bool = True) -> None:
+        for group in self.iteration_params:
+            for name, param in group.named_parameters():
+                if name.startswith("mlp__"):
+                    param.requires_grad_(requires_grad)
         for block in self.blocks:
             layer = cast(nn.Module, block.mlp)
             layer.requires_grad_(requires_grad)
 
     def self_attention_requires_grad_(self, requires_grad: bool = True) -> None:
+        for group in self.iteration_params:
+            for name, param in group.named_parameters():
+                if name.startswith("self_attention__"):
+                    param.requires_grad_(requires_grad)
         for block in self.blocks:
             layer = cast(nn.Module, block.self_attention)
             layer.requires_grad_(requires_grad)
@@ -1198,6 +1423,7 @@ class ViT(nn.Module):
         if self.patch_embed_norm is not None:
             self.patch_embed_norm.requires_grad_(requires_grad)
         self.blocks.requires_grad_(requires_grad)
+        self.iteration_params.requires_grad_(requires_grad)
         self.output_norm.requires_grad_(requires_grad)
         if self.register_tokens is not None:
             self.register_tokens.requires_grad_(requires_grad)

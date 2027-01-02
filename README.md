@@ -66,6 +66,34 @@ features = model(x)
 logits = model.heads["cls"](features.visual_tokens)  # B, 10
 ```
 
+### Initialization for training from scratch
+
+The following options change the starting weights of a new encoder. They add no checkpoint keys.
+The defaults keep the original initialization. For looped checkpoints, preserve the residual scaling setting
+when loading weights because it also determines the gains on later passes.
+
+```python
+from dataclasses import replace
+
+experiment = replace(
+    config,
+    patch_init="orthogonal",
+    residual_init="depth_scaled",
+    layer_scale=0.1,
+)
+model = experiment.instantiate()
+```
+
+- `patch_init="standard"` uses bounded normal weights. `"orthogonal"` applies reduced QR to the flattened 2D
+  or 3D patch projection and preserves its Frobenius norm. The columns are orthogonal for expansion and the rows
+  are orthogonal for compression. Patch stride and masking stay unchanged.
+- `residual_init="zero"` zeros the attention output and unconditioned MLP output. `"depth_scaled"` divides the
+  original random output weights by `sqrt(2 * l)` in encoder block `l`, counting from one. AdaLN retains its
+  configured gate. LayerScale remains an independent setting.
+
+These options reuse the original random draws. Cross-attention and decoder output projections retain their
+existing initialization. In a teacher-student setup, construct the student before copying it to the teacher.
+
 ### Global and visual token pathways
 
 By default, CLS, register, and visual tokens share every encoder parameter. Token specialization can give the
@@ -116,6 +144,8 @@ device. IDs must be in bounds. Output order follows the supplied IDs. Use ascend
 match the Boolean mask order. Pass only one of `mask` and `patch_indices`. Explicit indices avoid
 the host synchronization needed to determine a Boolean mask's output length. Compass reuses
 the same indices for rotations. See the [stem measurements](benchmark_results/patch_embedding/README.md).
+
+For recurrent encoders, see [Combine looping and sparse patches](#combine-looping-and-sparse-patches).
 
 With stochastic depth enabled, each dense encoder branch samples its own examples without replacement.
 Attention selects the matching RoPE rows. On CUDA with a three-dimensional FP32 residual stream,
@@ -186,6 +216,8 @@ Packed attention is an opt-in Linux NVIDIA CUDA path for BF16 or FP16 on Ampere-
 as contiguous values and CUDA `int32` cumulative sequence offsets. Dense `ViT.forward()` and `ViTFeatures` behavior is
 unchanged.
 
+For looped models, [group images by visible patch count](#combine-looping-and-sparse-patches).
+
 Use `forward_packed` when images have the same spatial size but only a variable subset of patches is valid:
 
 ```python
@@ -211,7 +243,7 @@ jagged at the SDPA boundary.
 `backend="pytorch"` selects the PyTorch jagged NestedTensor SDPA path. Its full-graph dynamic helper adapts
 to changes in total tokens, batch count, and sequence lengths. `backend="flash_attention"` is explicit and raises an
 installation, compatibility, or qualification error unless the installed version passed the production gate. The
-default installation does not add FlashAttention. Packed execution rejects token specialization, conditioned MLPs,
+default installation does not add FlashAttention. Packed execution rejects recurrence, token specialization, conditioned MLPs,
 quantization, `torch.export`, 3D inputs, FP32, pre-Ampere GPUs, and explainability tracing. The path supports activation
 checkpointing and sequence-level stochastic depth, including a finite zero residual scale at a drop-path rate of one.
 
@@ -413,3 +445,122 @@ Both use the model's normalized patch centers, period base and seeded coordinate
 For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of shape `[total_tokens,2]`
 as `rope` to `encode_packed`. Other variants expect shared sine and cosine tables.
 Use `model.prepare_rope(grid, layer=i)` to inspect one layer. Train new variants before comparing accuracy.
+
+### Looped encoders
+
+A looped encoder runs a prefix once, repeats a contiguous group of blocks, then runs an optional suffix.
+`depth` counts distinct blocks. The effective depth is
+`depth + (recurrent_iterations - 1) * recurrent_blocks`. By default, each block runs once.
+
+```python
+from dataclasses import replace
+
+looped = replace(
+    config,
+    depth=6,
+    recurrent_blocks=2,
+    recurrent_iterations=4,
+    separate_iteration_norms=True,
+    residual_init="depth_scaled",
+)
+model = looped.instantiate()
+final = model(images)                       # 4 + 2 * 4 = 12 blocks
+short = model(images, iterations=2)         # 4 + 2 * 2 = 8 blocks
+exits = model.forward_iterations(images)    # four ViTFeatures in execution order
+```
+
+Use `recurrent_blocks=depth` to repeat the whole stack. Set `recurrent_suffix_blocks` to reserve
+independent blocks after the core. For example, eight distinct blocks, a two-block core, two suffix
+blocks and three passes execute 4 + 2 × 3 + 2 blocks. Each requested exit runs the suffix on its own
+branch. A final-only call runs the suffix once. Only the raw core state continues to the next pass.
+
+Each shared parameter has one checkpoint entry and accumulates gradients from all uses. Dropout and
+stochastic depth draw fresh masks per execution. With `separate_iteration_norms=True`, each pass owns
+its pre-norms, Q/K norms and LayerScale parameters. The configured pass count then limits the runtime
+budget. Shared norms allow longer budgets. With depth scaling, each residual branch receives an extra
+factor of `sqrt(physical_depth / effective_depth)`. For progressive training, `last_iteration_gain`
+scales both residuals of the last core pass from zero to one. The pass still runs at zero.
+With depth scaling, the suffix counts that pass in proportion to its gain.
+
+With separate iteration norms, compile the whole encoder with `torch.compile(model)` or `model.compile()`.
+If you compile an attention or MLP submodule in place, the first pass uses that compiled callable.
+Later passes use eager execution for the copied submodule so that it reads the correct weights.
+Do not replace core submodules or their bound `forward` methods with compiled wrappers.
+These wrappers can change parameter paths or bypass per-pass weights.
+For FSDP2 multi-exit training, call `register_fsdp_forward_method(model, "forward_iterations")` from `torch.distributed.fsdp` after sharding the model.
+
+#### Combine looping and sparse patches
+
+Choose the visible patches once per image. Each pass processes the same selected sequence.
+The selected positions can differ between images. RoPE uses the original grid coordinates on
+every pass. Changing the loop budget changes depth. It does not prune more patches.
+
+| Input or task | Recommended interface |
+| --- | --- |
+| Same visible count, different locations | Use `model(images, mask=visible, iterations=k)`. A Boolean `True` keeps a patch. |
+| Compiled or exported sparse 2D forward | Use `model(images, patch_indices=ids, iterations=k)` with a fixed budget. |
+| Supervise several sparse exits | Use `model.forward_iterations(images, patch_indices=ids)` to reuse the prefix and core state. |
+| Different visible counts | Group images by exact count before the forward pass. Run each group with its own index tensor. |
+| Stop individual images between passes | The split stages currently accept unmasked inputs only. For sparse inputs, group by a known budget and visible count. |
+| Packed variable-length sequences | `forward_packed` and `encode_packed` require a non-recurrent encoder. |
+
+For 2D inputs, use unique, in-bounds, zero-based patch IDs in row-major grid coordinates.
+Exclude CLS and register tokens. Supply either a mask or indices. A ragged Boolean mask pads
+shorter sequences to the longest one. Those padding tokens participate in attention and can
+change the output. Do not pad index rows with duplicate IDs.
+
+The example groups three images from an 8 × 8 patch grid. It keeps the original image order
+and returns each image's patch IDs alongside the corresponding visual features.
+
+```python
+from collections import defaultdict
+
+import torch
+
+patches = [[0, 7, 56, 63], [9, 18], [1, 6, 57, 62]]
+groups = defaultdict(list)
+for row, ids in enumerate(patches):
+    groups[len(ids)].append(row)
+
+model.eval()
+results = [None] * len(patches)
+with torch.inference_mode():
+    for rows in groups.values():
+        ids = torch.tensor([patches[row] for row in rows], device=images.device, dtype=torch.long)
+        features = model(images[rows], patch_indices=ids, iterations=2)
+        for row, positions, tokens in zip(rows, ids, features.visual_tokens, strict=True):
+            results[row] = (positions, tokens)
+```
+
+For dense prediction, scatter these tokens back to their original positions and retain a validity
+mask for missing locations. Keep grouping outside compiled or exported graphs. If you control the
+mask sampler, a common visible count avoids small batches and extra input shapes. During training,
+weight each group's mean loss by its share of the batch for an image-averaged objective.
+
+#### Continue inference from a selected exit
+
+For unmasked dense inference, use the stages in `vit.recurrent`. The caller chooses the stopping
+rule and tracks original row indices. The example continues only selected images after pass one.
+
+```python
+import torch
+from vit.recurrent import InitialEncoder, RecurrentStep
+
+model.eval()
+with torch.inference_mode():
+    state, tables = InitialEncoder(model)(images)
+    state, first = RecurrentStep(model, iteration=1)(state, tables)
+    keep = torch.arange(0, len(images), 2, device=images.device)
+    state, second = RecurrentStep(model, iteration=2)(state[keep], tables)
+    result = first.index_copy(0, keep, second)
+```
+
+The readout contains all tokens in the usual prefix and patch order. Keep the rotation tables unchanged.
+Each exported stage stores only the weights it uses. Create stages after loading and moving the model.
+Use tables from the same prefix execution. The step checks their shape but cannot detect different grids with the same token count.
+For conditioned models, supply conditioning to each stage and select its rows with the same indices.
+Export the complete model for a fixed budget, or export the prefix and one step per pass with
+`torch.export.export`. Use a dynamic first dimension on the state for varying active batch sizes.
+See [the split export test](tests/test_recurrence.py) for the shape specification. Masked inputs and
+patch indices use the full model or `forward_iterations`. Packed execution, attention tracing
+and explainability tracing do not support recurrence.

@@ -253,6 +253,7 @@ class TransformerEncoderLayer(nn.Module):
         specialize_global_token_qkv: bool = False,
         token_specialized_attention_compile_mode: TokenSpecializedAttentionCompileMode = "auto",
         token_specialized_attention_static_batch_sizes: tuple[int, ...] | None = None,
+        residual_depth: int | None = None,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
@@ -317,8 +318,17 @@ class TransformerEncoderLayer(nn.Module):
             if layer_scale is not None
             else nn.Identity()
         )
-        _zero_residual_outputs(self.self_attention.out_proj)
-        _zero_mlp_residual_output(self.mlp)
+        if residual_depth is None:
+            _zero_residual_outputs(self.self_attention.out_proj)
+            _zero_mlp_residual_output(self.mlp)
+        else:
+            if residual_depth < 1:
+                raise ValueError("residual_depth must be positive")
+            # Reuse the original truncated normal draws before quantization.
+            with torch.no_grad():
+                scale = (2 * residual_depth) ** -0.5
+                self.self_attention.out_proj.weight.mul_(scale)
+                self.mlp.fc2.weight.mul_(scale)
         self.apply_quantization(mlp_quantization_config, qkv_quantization_config, attn_quantization_config)
 
     def apply_quantization(
@@ -333,11 +343,22 @@ class TransformerEncoderLayer(nn.Module):
             self.self_attention.apply_quantization(qkv_quantization_config, attn_quantization_config)
 
     def forward(
-        self, x: Tensor, rope: Tensor | IndexedRotations | None = None, conditioning: Tensor | None = None
+        self,
+        x: Tensor,
+        rope: Tensor | IndexedRotations | None = None,
+        conditioning: Tensor | None = None,
+        residual_gain: float | Tensor = 1.0,
+        _iteration_params: nn.ParameterDict | None = None,
     ) -> Tensor:
-        return self._mlp_residual(self._attention_residual(x, rope), conditioning)
+        if isinstance(residual_gain, Tensor) and residual_gain.ndim != 0:
+            raise ValueError("residual_gain must be a scalar")
+        # Resolve pass weights after sharding hooks have materialized this block.
+        block = self if _iteration_params is None else _pass_block(self, _iteration_params)
+        return block._mlp_residual(block._attention_residual(x, rope, residual_gain), conditioning, residual_gain)
 
-    def _attention_residual(self, x: Tensor, rope: Tensor | IndexedRotations | None) -> Tensor:
+    def _attention_residual(
+        self, x: Tensor, rope: Tensor | IndexedRotations | None, gain: float | Tensor = 1.0
+    ) -> Tensor:
         batch_size = x.shape[0]
         keep_indices = _sample_rows(x, self.drop_path_rate, self.training)
         shortcut, x_residual, inverse = _split_branch(x, keep_indices)
@@ -348,9 +369,15 @@ class TransformerEncoderLayer(nn.Module):
         else:
             rope_residual = _subset_batched_rope(rope, keep_indices, batch_size)
         o = self.self_attention(x_residual, rope=rope_residual)
-        return _merge_branch(shortcut, o, keep_indices, inverse, self.layer_scale_attn)
+        return _merge_branch(
+            shortcut,
+            o if isinstance(gain, float) and gain == 1.0 else o * gain,
+            keep_indices,
+            inverse,
+            self.layer_scale_attn,
+        )
 
-    def _mlp_residual(self, x: Tensor, conditioning: Tensor | None) -> Tensor:
+    def _mlp_residual(self, x: Tensor, conditioning: Tensor | None, gain: float | Tensor = 1.0) -> Tensor:
         ids = _sample_rows(x, self.drop_path_rate, self.training)
         if (
             ids is not None
@@ -366,7 +393,9 @@ class TransformerEncoderLayer(nn.Module):
         else:
             shortcut, selected, inverse = _split_branch(x, ids)
             o = _forward_mlp(self.mlp, selected, conditioning, ids, x.shape[0])
-        return _merge_branch(shortcut, o, ids, inverse, self.layer_scale_mlp)
+        return _merge_branch(
+            shortcut, o if isinstance(gain, float) and gain == 1.0 else o * gain, ids, inverse, self.layer_scale_mlp
+        )
 
     def forward_packed(
         self,
@@ -395,9 +424,56 @@ class TransformerEncoderLayer(nn.Module):
     if TYPE_CHECKING:
 
         def __call__(
-            self, x: Tensor, rope: Tensor | IndexedRotations | None = None, conditioning: Tensor | None = None
+            self,
+            x: Tensor,
+            rope: Tensor | IndexedRotations | None = None,
+            conditioning: Tensor | None = None,
+            residual_gain: float | Tensor = 1.0,
+            _iteration_params: nn.ParameterDict | None = None,
         ) -> Tensor:
-            return self.forward(x, rope, conditioning)
+            return self.forward(x, rope, conditioning, residual_gain, _iteration_params)
+
+
+def _validate_pass_module(module: nn.Module) -> None:
+    if "_orig_mod" in module._modules or "forward" in vars(module):
+        raise RuntimeError(
+            "Separate iteration norms require the original module hierarchy and forward methods. "
+            "Compile the whole encoder with torch.compile(model) or in-place model.compile()."
+        )
+
+
+def _pass_block(block: TransformerEncoderLayer, group: nn.ParameterDict) -> TransformerEncoderLayer:
+    """Give one call private module registries while sharing the underlying tensors."""
+    # FSDP2 subclasses override __new__ and cannot be copied with copy.copy.
+    _validate_pass_module(block)
+    view = object.__new__(type(block))
+    view.__dict__ = vars(block).copy()
+    view.__dict__.pop("_compiled_call_impl", None)
+    view._modules = block._modules.copy()
+    view._parameters = block._parameters.copy()
+    copies: dict[str, nn.Module] = {"": view}
+    for key, parameter in group.items():
+        path = ""
+        for child in key.split("__")[:-1]:
+            parent = copies[path]
+            path += "." + child
+            if path not in copies:
+                source = parent.get_submodule(child)
+                _validate_pass_module(source)
+                node = object.__new__(type(source))
+                node.__dict__ = vars(source).copy()
+                node.__dict__.pop("_compiled_call_impl", None)
+                node._modules = node._modules.copy()
+                node._parameters = node._parameters.copy()
+                parent._modules[child] = node
+                copies[path] = node
+        name = key.split("__")[-1]
+        # FSDP exposes unflattened tensors as attributes during forward.
+        if name in vars(copies[path]):
+            vars(copies[path])[name] = parameter
+        else:
+            copies[path]._parameters[name] = parameter
+    return view
 
 
 class TransformerDecoderLayer(nn.Module):

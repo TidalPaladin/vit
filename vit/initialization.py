@@ -34,3 +34,15 @@ def init_conv(
     trunc_normal_(module.weight, std=std)
     if zero_bias:
         zero_bias_if_present(module)
+
+
+@torch.no_grad()
+def orthogonalize_patch_(weight: Tensor) -> None:
+    """Orthogonalize the existing draw without changing its energy or consuming RNG."""
+    matrix = weight.flatten(1)
+    tall = matrix if matrix.size(0) >= matrix.size(1) else matrix.T
+    source = tall.to(torch.float64 if weight.dtype == torch.float64 else torch.float32)
+    q, r = torch.linalg.qr(source, mode="reduced")
+    # Resolve QR sign ambiguity so the axes have no preferred orientation.
+    q.mul_(torch.where(r.diagonal() < 0, -1.0, 1.0))
+    tall.copy_(q * (source.norm() / q.size(1) ** 0.5))
