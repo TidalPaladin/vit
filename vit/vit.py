@@ -162,8 +162,29 @@ class ViTConfig:
     recurrent_iterations: int = 1
     separate_iteration_norms: bool = False
     recurrent_suffix_blocks: int = 0
+    # Zero-based physical encoder blocks, including shared recurrent blocks.
+    moe_blocks: Sequence[int] = ()
+    moe_experts: int = 4
+    moe_routing: Literal["expert", "token"] = "expert"
+    moe_top_k: int = 1
 
     def _validate_encoder_options(self) -> None:
+        if (
+            not isinstance(self.moe_blocks, Sequence)
+            or isinstance(self.moe_blocks, (str, bytes, bytearray))
+            or any(type(i) is not int or not 0 <= i < self.depth for i in self.moe_blocks)
+            or len(set(self.moe_blocks)) != len(self.moe_blocks)
+        ):
+            raise ValueError("moe_blocks must contain unique zero-based encoder block indices")
+        object.__setattr__(self, "moe_blocks", tuple(self.moe_blocks))
+        if type(self.moe_experts) is not int or self.moe_experts < 2:
+            raise ValueError("moe_experts must be an integer >= 2")
+        if type(self.moe_top_k) is not int or not 1 <= self.moe_top_k <= self.moe_experts:
+            raise ValueError("moe_top_k must be between 1 and moe_experts")
+        if self.moe_routing not in ("expert", "token"):
+            raise ValueError("moe_routing must be expert or token")
+        if self.moe_blocks and (self.conditioning_size is not None or self.glu_max_autotune_gemm):
+            raise ValueError("MoE does not support conditioning or glu_max_autotune_gemm")
         if type(self.separate_iteration_norms) is not bool:
             raise ValueError("separate_iteration_norms must be a boolean")
         if type(self.recurrent_blocks) is not int or not 0 <= self.recurrent_blocks <= self.depth:
@@ -568,6 +589,8 @@ class ViT(nn.Module):
         super().__init__()
         # Object-tagged training YAML bypasses dataclass __post_init__.
         config._validate_encoder_options()
+        if config.moe_blocks and mlp_quantization_config is not None:
+            raise ValueError("MoE does not support MLP quantization")
         self._config = config
         self._packed_quantization_enabled = any(
             quantization_config is not None
@@ -671,6 +694,8 @@ class ViT(nn.Module):
         qkv_quantization_config: Any | None = None,
         attn_quantization_config: Any | None = None,
     ) -> None:
+        if self.config.moe_blocks and mlp_quantization_config is not None:
+            raise ValueError("MoE does not support MLP quantization")
         if any(
             quantization_config is not None
             for quantization_config in (
@@ -699,7 +724,11 @@ class ViT(nn.Module):
         attn_quantization_config: Any | None,
         device: torch.device | None,
     ) -> TransformerEncoderLayer:
-        if self.config.token_specialization_enabled or self.config.residual_init == "depth_scaled":
+        if (
+            self.config.moe_blocks
+            or self.config.token_specialization_enabled
+            or self.config.residual_init == "depth_scaled"
+        ):
             return self.create_encoder_layer(
                 mlp_quantization_config,
                 qkv_quantization_config,
@@ -759,6 +788,9 @@ class ViT(nn.Module):
             num_global_tokens=self.config.num_global_tokens,
             specialize_global_token_norms=self.config.specialize_global_token_norms,
             specialize_global_token_qkv=specialize_global_token_qkv,
+            moe_experts=self.config.moe_experts if block_index in self.config.moe_blocks else None,
+            moe_top_k=self.config.moe_top_k,
+            moe_routing=self.config.moe_routing,
             residual_depth=block_index + 1 if self.config.residual_init == "depth_scaled" else None,
             token_specialized_attention_compile_mode=compile_mode,
             token_specialized_attention_static_batch_sizes=static_batch_sizes,
@@ -980,6 +1012,8 @@ class ViT(nn.Module):
             raise ValueError("conditioning is required when config.conditioning_size is set")
 
     def _validate_packed_execution(self) -> None:
+        if self.config.moe_blocks:
+            raise RuntimeError("packed execution does not support MoE")
         if self.config.recurrent_blocks:
             raise RuntimeError("packed execution does not support recurrence")
         if torch.compiler.is_exporting():
@@ -1136,6 +1170,12 @@ class ViT(nn.Module):
             backend=backend,
         )
 
+    def _mask_encoder_tokens(self, x: Tensor, mask: Tensor | None) -> Tensor:
+        if mask is None:
+            return x
+        # Padding would compete with visible patches for expert capacity.
+        return apply_mask(mask, x, allow_ragged=not self.config.moe_blocks)
+
     def _prepare_encoder(
         self,
         x: Tensor,
@@ -1162,7 +1202,7 @@ class ViT(nn.Module):
         else:
             x = self.stem(x)
         x = self.normalize_patch_embeddings(x)
-        x = apply_mask(mask, x) if mask is not None else x
+        x = self._mask_encoder_tokens(x, mask)
         x = self.add_prefix_tokens(x)
 
         rotations = self._encoder_rotations(
@@ -1385,7 +1425,7 @@ class ViT(nn.Module):
         tokenized_size = self.stem.tokenized_size(x.shape[2:])
         x = self.stem(x)
         x = self.normalize_patch_embeddings(x)
-        x = apply_mask(mask, x) if mask is not None else x
+        x = self._mask_encoder_tokens(x, mask)
         x = self.add_prefix_tokens(x)
         prepared = self.prepare_rotations(tokenized_size, mask, rope_seed)
 

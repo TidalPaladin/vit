@@ -446,6 +446,57 @@ For Compass, pass concatenated `model.rope.coordinates(H,W,rope_seed)` rows of s
 as `rope` to `encode_packed`. Other variants expect shared sine and cosine tables.
 Use `model.prepare_rope(grid, layer=i)` to inspect one layer. Train new variants before comparing accuracy.
 
+### Mixture-of-experts encoder blocks
+
+Select the physical blocks that should route tokens to independent MLPs. The default
+`moe_blocks=()` keeps the dense model and its checkpoint keys. For example, use one
+bank immediately before the recurrent core in a six-block encoder.
+
+```python
+from dataclasses import replace
+
+prefix = replace(
+    config,
+    depth=6,
+    recurrent_blocks=2,
+    recurrent_iterations=4,
+    separate_iteration_norms=True,
+    residual_init="depth_scaled",
+    moe_blocks=(3,),
+    moe_experts=4,
+    moe_routing="expert",
+    moe_top_k=1,
+)
+model = prefix.instantiate()
+token_model = replace(prefix, moe_routing="token", moe_top_k=2).instantiate()
+```
+
+Indices start at zero. Each selected block has its own router and experts. A repeated
+block shares its bank across visits and routes again on every visit. Placing the bank
+in the prefix pays the dispatch cost once. Ordinary encoders can use the same fields
+without recurrence. Each expert uses the configured activation and `ffn_hidden_size`.
+
+- **Expert choice** selects the highest-scoring `ceil(N * moe_top_k / moe_experts)`
+  tokens per image per expert. N includes CLS, registers and the visible patches.
+  With 72 tokens, four experts and k=1, each expert selects 18 tokens. Multiple
+  selections are averaged. An unselected token skips the MLP residual update.
+  Selection is independent across images, including when using `patch_indices`.
+- **Token choice** sends each token to exactly `moe_top_k` experts and averages
+  their outputs. No capacity limit drops tokens. Load can be uneven. Eager execution
+  groups assignments by expert with one host transfer for split sizes. Compiled
+  and exported token choice evaluates all experts and masks their contributions
+  to avoid data-dependent shapes. Expert choice retains sparse dispatch in graphs.
+
+Both modes use a softmax over experts and a straight-through gradient for selected
+scores. The forward pass gives selected experts equal weight. The backbone adds no
+auxiliary loss or routing state. To monitor routing in eager mode, attach a forward
+hook to `model.get_block(3).mlp.router` and collect the logits for each invocation.
+Detach diagnostic tensors and account for activation checkpoint recomputation.
+Zero residual initialization delays router gradients until output projections learn.
+
+Use fixed-length batches for MoE. Packed execution, conditioned MLPs, MLP quantization,
+GLU GEMM autotuning and explainability tracing are unsupported with routed blocks.
+
 ### Looped encoders
 
 A looped encoder runs a prefix once, repeats a contiguous group of blocks, then runs an optional suffix.

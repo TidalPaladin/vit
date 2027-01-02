@@ -60,6 +60,8 @@ def apply_mask(
     x: Tensor,
     fill_value: float | Tensor | None = None,
     padding_value: float | Tensor = 0,
+    *,
+    allow_ragged: bool = True,
 ) -> Tensor:
     r"""Apply the mask to tokens.
 
@@ -72,6 +74,7 @@ def apply_mask(
         x: Input tensor
         fill_value: Value to fill the masked tokens with. If ``None``, the masked tokens are removed.
         padding_value: Padding value used when the mask is ragged.
+        allow_ragged: If false, require equal token counts when removing masked tokens.
 
     Shapes:
         mask - :math:`(N, L)` where :math:`L` is the number of tokens
@@ -90,8 +93,9 @@ def apply_mask(
         return _apply_with_fill(mask, x, fill_value)
     elif not mask_is_ragged(mask):
         return _apply_non_ragged(mask, x)
-    else:
-        return _apply_ragged(mask, x, padding_value)
+    elif not allow_ragged:
+        raise ValueError("Expected equal visible patch counts. Group images by count or use patch_indices.")
+    return _apply_ragged(mask, x, padding_value)
 
 
 def unapply_mask(mask: Tensor, x: Tensor) -> Tensor:

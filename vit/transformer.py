@@ -1,3 +1,4 @@
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -9,6 +10,7 @@ from .attention import CrossAttention, SelfAttention, TokenSpecializedAttentionC
 from .fused import AdaNormMLP, NormMLP, _MLPIntermediates
 from .initialization import zero_bias_if_present
 from .layer_scale import LayerScale
+from .moe import MoE, Routing
 from .norm import NormType
 from .packed import PackedAttentionBackend, PackedSequence
 from .rope import IndexedRotations
@@ -145,6 +147,8 @@ def _forward_mlp_with_intermediates(
         return mlp._forward_with_intermediates(x, conditioning=conditioning)
     if conditioning is not None:
         raise ValueError("conditioning is not supported unless transformer conditioning_size is set")
+    if isinstance(mlp, MoE):
+        raise ValueError("MoE does not support dense MLP traces")
     return mlp._forward_with_intermediates(x)
 
 
@@ -166,7 +170,13 @@ def _make_mlp(
     device: torch.device | None,
     dtype: torch.dtype | None,
     num_global_tokens: int = 0,
+    moe_experts: int | None = None,
+    moe_routing: Routing = "expert",
+    moe_top_k: int = 1,
+    residual_depth: int | None = None,
 ) -> NormMLP:
+    if moe_experts is not None and (conditioning_size is not None or glu_max_autotune_gemm):
+        raise ValueError("MoE does not support conditioning or glu_max_autotune_gemm")
     if conditioning_size is not None:
         return AdaNormMLP(
             hidden_size=hidden_size,
@@ -185,7 +195,12 @@ def _make_mlp(
             device=device,
             dtype=dtype,
         )
-    return NormMLP(
+    factory = (
+        NormMLP
+        if moe_experts is None
+        else partial(MoE, experts=moe_experts, routing=moe_routing, top_k=moe_top_k, residual_depth=residual_depth)
+    )
+    return factory(
         hidden_size=hidden_size,
         ffn_hidden_size=ffn_hidden_size,
         bias=bias,
@@ -254,6 +269,9 @@ class TransformerEncoderLayer(nn.Module):
         token_specialized_attention_compile_mode: TokenSpecializedAttentionCompileMode = "auto",
         token_specialized_attention_static_batch_sizes: tuple[int, ...] | None = None,
         residual_depth: int | None = None,
+        moe_experts: int | None = None,
+        moe_routing: Routing = "expert",
+        moe_top_k: int = 1,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
@@ -279,6 +297,10 @@ class TransformerEncoderLayer(nn.Module):
             **factory_kwargs,
         )
         self.mlp = _make_mlp(
+            moe_experts=moe_experts,
+            moe_routing=moe_routing,
+            moe_top_k=moe_top_k,
+            residual_depth=residual_depth,
             hidden_size=hidden_size,
             ffn_hidden_size=ffn_hidden_size,
             bias=mlp_bias,
@@ -328,7 +350,8 @@ class TransformerEncoderLayer(nn.Module):
             with torch.no_grad():
                 scale = (2 * residual_depth) ** -0.5
                 self.self_attention.out_proj.weight.mul_(scale)
-                self.mlp.fc2.weight.mul_(scale)
+                if not isinstance(self.mlp, MoE):
+                    self.mlp.fc2.weight.mul_(scale)
         self.apply_quantization(mlp_quantization_config, qkv_quantization_config, attn_quantization_config)
 
     def apply_quantization(
@@ -338,6 +361,8 @@ class TransformerEncoderLayer(nn.Module):
         attn_quantization_config: Any | None = None,
     ) -> None:
         if mlp_quantization_config is not None:
+            if isinstance(self.mlp, MoE):
+                raise ValueError("MoE does not support MLP quantization")
             self.mlp.apply_quantization(mlp_quantization_config)
         if qkv_quantization_config is not None or attn_quantization_config is not None:
             self.self_attention.apply_quantization(qkv_quantization_config, attn_quantization_config)
@@ -407,6 +432,8 @@ class TransformerEncoderLayer(nn.Module):
         """Apply an encoder block to flat packed values with sequence-level drop path."""
         if isinstance(self.mlp, AdaNormMLP):
             raise RuntimeError("packed transformer execution does not support conditioned MLPs")
+        if isinstance(self.mlp, MoE):
+            raise RuntimeError("packed execution does not support MoE")
         if self.mlp.visual_norm is not None:
             raise RuntimeError("packed transformer execution does not support token specialization")
         if self.mlp.quantization_config is not None:
