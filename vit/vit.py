@@ -34,7 +34,7 @@ from .patch_embed import PatchEmbed2d, PatchEmbed3d
 from .pos_enc import PositionEncoder
 from .rope import IndexedRotations, RopePositionEmbedding, RopeVariant
 from .tokens import apply_mask, create_mask
-from .transformer import CrossAttentionTransformer, TransformerDecoderLayer, TransformerEncoderLayer
+from .transformer import CrossAttentionTransformer, TransformerDecoderLayer, TransformerEncoderLayer, _pass_block
 
 
 HeadConfigType = HeadConfig | AttentivePoolHeadConfig | TransposedConv2dHeadConfig | UpsampleHeadConfig
@@ -166,8 +166,6 @@ class ViTConfig:
     def _validate_encoder_options(self) -> None:
         if type(self.separate_iteration_norms) is not bool:
             raise ValueError("separate_iteration_norms must be a boolean")
-        if self.separate_iteration_norms and (not self.recurrent_blocks or self.recurrent_iterations < 2):
-            raise ValueError("separate_iteration_norms requires a repeated core")
         if type(self.recurrent_blocks) is not int or not 0 <= self.recurrent_blocks <= self.depth:
             raise ValueError("recurrent_blocks must be between zero and depth")
         suffix = self.recurrent_suffix_blocks
@@ -179,6 +177,8 @@ class ViTConfig:
             raise ValueError("recurrent_suffix_blocks must fit after a recurrent core")
         if type(self.recurrent_iterations) is not int or self.recurrent_iterations < 1:
             raise ValueError("recurrent_iterations must be a positive integer")
+        if self.separate_iteration_norms and (not self.recurrent_blocks or self.recurrent_iterations < 2):
+            raise ValueError("separate_iteration_norms requires a repeated core")
         if not self.recurrent_blocks and self.recurrent_iterations != 1:
             raise ValueError("multiple iterations require recurrent_blocks")
         if self.patch_init not in ("standard", "orthogonal"):
@@ -1010,6 +1010,7 @@ class ViT(nn.Module):
         RoPE is configured, ``rope`` must contain sine/cosine rows aligned with
         ``visual_features.values``.
         """
+        self._validate_packed_execution()
         normalized = visual_features.with_values(self.normalize_patch_embeddings(visual_features.values))
         return self._encode_packed_normalized(
             normalized,
@@ -1028,7 +1029,6 @@ class ViT(nn.Module):
         output_norm: bool,
         backend: PackedAttentionBackend,
     ) -> PackedViTFeatures:
-        self._validate_packed_execution()
         if self.rope is not None and rope is None:
             raise ValueError("packed RoPE values are required when the ViT uses RoPE")
         if self.rope is None and rope is not None:
@@ -1179,7 +1179,7 @@ class ViT(nn.Module):
         iteration: int,
         conditioning: Tensor | None = None,
         ramp: float = 1.0,
-        depth_offset: int = 0,
+        depth_offset: float = 0,
     ) -> Tensor:
         for index in range(start, stop):
             block = self.blocks[index]
@@ -1194,13 +1194,17 @@ class ViT(nn.Module):
             if iteration and self.config.separate_iteration_norms:
                 slot = (iteration - 1) * self.config.recurrent_blocks + index - start
                 group = self.iteration_params[slot]
-                params: dict[str, Tensor] = {k.replace("__", "."): v for k, v in group.named_parameters()}
-                args = (x, rope, conditioning, gain)
-                if self.config.activation_checkpointing and self.training:
-                    x = cast(Tensor, checkpoint(torch.func.functional_call, block, params, args, use_reentrant=False))
+                assert isinstance(group, nn.ParameterDict)
+                if type(block).forward is not TransformerEncoderLayer.forward:
+                    # Custom forwards can read norms before or after calling super().
+                    block = _pass_block(block, group)
                 else:
-                    x = torch.func.functional_call(block, params, args)
-            elif self.config.activation_checkpointing and self.training:
+                    if self.config.activation_checkpointing and self.training:
+                        x = cast(Tensor, checkpoint(block, x, rope, conditioning, gain, group, use_reentrant=False))
+                    else:
+                        x = block(x, rope, conditioning, gain, group)
+                    continue
+            if self.config.activation_checkpointing and self.training:
                 x = cast(Tensor, checkpoint(block, x, rope, conditioning, gain, use_reentrant=False))
             elif gain == 1.0:
                 x = block(x, rope=rope, conditioning=conditioning)
@@ -1222,6 +1226,31 @@ class ViT(nn.Module):
         patch_indices: Tensor | None = None,
     ) -> tuple[ViTFeatures, ...]:
         """Run the prefix once and return normalized exits without normalizing the recurrent state."""
+        return self._forward_iterations(
+            x,
+            mask,
+            rope_seed,
+            iterations=iterations,
+            last_iteration_gain=last_iteration_gain,
+            collect_all=collect_all,
+            output_norm=output_norm,
+            conditioning=conditioning,
+            patch_indices=patch_indices,
+        )
+
+    def _forward_iterations(
+        self,
+        x: Tensor,
+        mask: Tensor | None = None,
+        rope_seed: int | None = None,
+        *,
+        iterations: int | None = None,
+        last_iteration_gain: float = 1.0,
+        collect_all: bool = True,
+        output_norm: bool = True,
+        conditioning: Tensor | None = None,
+        patch_indices: Tensor | None = None,
+    ) -> tuple[ViTFeatures, ...]:
         if not self.config.recurrent_blocks and last_iteration_gain != 1:
             raise ValueError("last_iteration_gain requires a recurrent core")
         if not 0 <= last_iteration_gain <= 1:
@@ -1265,7 +1294,8 @@ class ViT(nn.Module):
                         len(self.blocks),
                         0,
                         conditioning,
-                        depth_offset=step * self.config.recurrent_blocks,
+                        depth_offset=(step + (last_iteration_gain - 1 if step + 1 == count else 0))
+                        * self.config.recurrent_blocks,
                     )
                     if self.config.recurrent_suffix_blocks
                     else x
@@ -1286,7 +1316,7 @@ class ViT(nn.Module):
         iterations: int | None = None,
         last_iteration_gain: float = 1.0,
     ) -> ViTFeatures:
-        return self.forward_iterations(
+        return self._forward_iterations(
             x,
             mask,
             rope_seed,
@@ -1347,6 +1377,8 @@ class ViT(nn.Module):
         mask: Tensor | None = None,
         rope_seed: int | None = None,
     ) -> dict[str, Tensor]:
+        if self.config.recurrent_blocks:
+            raise RuntimeError("attention tracing does not support recurrence")
         self._validate_conditioning(conditioning)
 
         # Prepare transformer input
@@ -1358,8 +1390,6 @@ class ViT(nn.Module):
         prepared = self.prepare_rotations(tokenized_size, mask, rope_seed)
 
         # Apply transformer
-        if self.config.recurrent_blocks:
-            raise RuntimeError("attention tracing does not support recurrence")
         weights: dict[str, Tensor] = {}
         for i, block in enumerate(self.blocks):
             assert isinstance(block, TransformerEncoderLayer)
