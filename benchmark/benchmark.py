@@ -107,6 +107,10 @@ def compute_gflops(model: ViT, input_shape: tuple[int, ...]) -> float:
     for img_dim, patch_dim in zip(img_size, patch_size):
         patch_embed_flops *= (img_dim // patch_dim) * patch_dim
 
+    # Both residual branches sample this many images before their projections.
+    if model.training and config.drop_path_rate > 0 and batch_size > 1:
+        batch_size = max(1, int(batch_size * (1 - config.drop_path_rate)))
+
     # Per-layer calculations
     # Self-attention: Q, K, V projections
     qkv_flops = 3 * batch_size * seq_len * hidden_size * hidden_size
@@ -131,8 +135,21 @@ def compute_gflops(model: ViT, input_shape: tuple[int, ...]) -> float:
     # Total per layer
     layer_flops = qkv_flops + attn_scores_flops + attn_output_flops + attn_proj_flops + ffn1_flops + ffn2_flops
 
-    # Total for all layers
-    transformer_flops = depth * layer_flops
+    # Count physical blocks by their execution multiplicity. This CLI calls
+    # eager forward, so token choice processes only its selected assignments.
+    repeats = config.recurrent_iterations - 1
+    end = depth - config.recurrent_suffix_blocks
+    start = end - config.recurrent_blocks
+    transformer_flops = (depth + repeats * config.recurrent_blocks) * layer_flops
+    if config.moe_blocks:
+        visits = sum(1 + repeats * (start <= i < end) for i in config.moe_blocks)
+        experts = config.moe_experts
+        assignments = seq_len * config.moe_top_k
+        if config.moe_routing == "expert":
+            assignments = experts * ((assignments + experts - 1) // experts)
+        router = batch_size * seq_len * hidden_size * experts
+        extra_ffn = (assignments - seq_len) * ((ffn1_flops + ffn2_flops) // seq_len)
+        transformer_flops += visits * (router + extra_ffn)
 
     # Total FLOPs
     total_flops = patch_embed_flops + transformer_flops

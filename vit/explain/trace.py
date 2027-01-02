@@ -176,6 +176,8 @@ def _trace_vit(
     intervention: Callable[[str, int, Tensor], Tensor] | None = None,
 ) -> ViTTrace:
     """Execute the model through its eager, inspectable transformer path."""
+    if model.config.moe_blocks:
+        raise ValueError("vit.explain does not support MoE encoders")
     if model.config.recurrent_blocks:
         raise ValueError("vit.explain does not support recurrent encoders")
     layout = make_token_layout(model, inputs, forward_args.mask)
